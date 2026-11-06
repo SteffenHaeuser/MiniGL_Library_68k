@@ -1,0 +1,3 @@
+[submodule "RadeonGL"]
+	path = RadeonGL
+	url = https://github.com/bubbob42/RadeonGL.git
