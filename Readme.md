@@ -1,208 +1,63 @@
-# PiStorm3D
+# RadeonGL
 
-PiStorm3D is a hardware-accelerated MiniGL implementation for classic Amiga systems using the Raspberry Pi VideoCore V3D GPU through PiStorm systems based on Raspberry Pi 4 / CM4 / 4B hardware.
-
-The project implements a substantial subset of the classic Amiga MiniGL API and translates rendering directly to the V3D hardware.
-
-It is primarily intended for accelerating existing and newly ported 68k OpenGL/MiniGL software on PiStorm-equipped Amigas.
-
-The MiniGLV3D sources, V3D backend, GCC build support and development test and demo programs will be provided through the source repository described below.
+RadeonGL is a `minigl.library` 29.1 for the ATI Radeon R200 family (Radeon
+8500, 9000, 9100, 9200, 9250) on Picasso96, for AmigaOS 3.x. It draws with
+the Radeon's own 3D engine and needs no Warp3D. It also has the dispatch
+interface of the current MiniGL SDK, so programs built with that SDK run on
+it unchanged, like on any other `minigl.library` 29.
 
 ## Source Code
 
-Source code was published in a Git repository. The location is:
+RadeonGL is developed in its own repository:
 
-[PiStorm3D source repository](https://github.com/SteffenHaeuser/PiStorm3D)
+[RadeonGL source repository](https://github.com/bubbob42/RadeonGL)
 
-The build instructions and references to source directories below apply to a checkout of that repository.
+This branch links that repository as a Git submodule, `RadeonGL/`, pinned
+to the latest release (0.6). To check out the branch with the source:
+
+    git clone --branch Radeon --recurse-submodules https://github.com/SteffenHaeuser/MiniGL_Library_68k.git
+
+You will find the build instructions, the full feature list and the GLQuake
+benchmarks in the README of the RadeonGL repository.
+
+## Download
+
+The binary package, `RadeonGL.lha`, is on the
+[releases page](https://github.com/bubbob42/RadeonGL/releases) of the
+RadeonGL repository. It contains an Installer, manuals in English and
+German, a card test, demos and the source.
 
 ## Status
 
-PiStorm3D is based on MiniGL V1.2 and implements its API together with additional extensions, equivalent to what was done on MiniGLQ3, but developed independent of this extension.
-
-MiniGL V1.2 operates under the Hyperion MiniGL Open Source License. The complete license is included as a separate file with this distribution.
-
-PiStorm3D is included in two forms:
-
-* A static linker library for creating executables which run directly on PiStorm systems using Raspberry Pi 4 / CM4 / 4B hardware.
-* An implementation based on the new `minigl.library` 3D standard. This allows software to run both on PiStorm Pi4/CM4/4B systems and on other supported hardware by installing a suitable `minigl.library` implementation for the target hardware.
-
-A `minigl.library` implementation for classic MiniGL-compatible hardware will be available on Aminet.
-
-A minigl.library implementation for Radeon 9200 hardware is currently under development by an independent third-party developer and is not part of the PiStorm3D project.
-
-A minigl.library implementation for PiStorm systems with Pi3 is in development by an independent third-party developer and is not part of the PiStorm3D project.
-
-minigl.library is distributed under the Hyperion MiniGL Open Source License, except for incorporated third-party components which remain under their respective original licenses.
-
-This includes V3D-related code derived from or based on work by Macoy Madson, Broadcom, VMware and Mesa. Those components retain their original copyright notices and license terms.
+Release 0.6. RadeonGL implements 100 of the 205 functions of
+`minigl.library` 29.1: everything GLQuake uses, and more. Lighting, fog,
+display lists, and contexts in a window or a bitmap are not implemented
+yet. The RadeonGL README lists everything that is missing.
 
 ## Requirements
 
-PiStorm3D requires:
+- A Radeon 8500, 9000, 9100, 9200 or 9250, driven by Picasso96 3.6 or
+  newer with its Radeon driver (`Radeon.card`).
+- A 68040 or 68060 with FPU, or a 68020 or 68030 with a 68881 or 68882
+  (a second build). The Installer picks the right one.
+- AmigaOS 3.1 or newer (tested on 3.2).
 
-* A compatible PiStorm setup with access to the Raspberry Pi VideoCore V3D GPU using Raspberry Pi 4 / CM4 / 4B hardware.
-* AmigaOS 3.x
-* RTG graphics
-* `cybergraphics.library` or Picasso96
+## Licence
 
-PiStorm3 is not supported because it uses a different 3D GPU architecture.
+RadeonGL's `minigl.library` contains MiniGL (the library shell and the 29.1
+programming interface), so it is under the Hyperion MiniGL Open Source
+License. RadeonGL's own code is also available under the MIT licence. The
+details are in the RadeonGL repository's `LICENSE`.
 
-## MiniGL API
+## Made with AI
 
-PiStorm3D follows the classic MiniGL programming model.
+RadeonGL was made with the help of AI. Claude, an AI model by Anthropic,
+wrote most of its code, its tests and its documentation, working under the
+direction of Marcus Gerards, who made the design decisions. Every release
+was tested on real hardware.
 
-Typical initialization for the statically linked PiStorm3D version is:
+## Author
 
-```c
-if (!MGLInit())
-    return 1;
-
-mglChoosePixelDepth(16);
-mglChooseWindowMode(GL_FALSE);
-
-if (!mglCreateContext(0, 0, 640, 480))
-{
-    MGLTerm();
-    return 1;
-}
-
-/* OpenGL/MiniGL rendering */
-
-mglDeleteContext();
-MGLTerm();
-```
-
-Applications using the shared `minigl.library` use `MiniGLOpen()` and `MiniGLClose()` instead of calling `MGLInit()` and `MGLTerm()` directly.
-
-When adapting an existing MiniGL application to `minigl.library`, the following changes are normally required:
-
-* Replace `MGLInit()` with `MiniGLOpen()`.
-* Replace `MGLTerm()` with `MiniGLClose()`.
-* Replace MiniGL includes such as `mgl/gl.h` with:
-
-```c
-#include <proto/minigl.h>
-```
-
-* Link against `libminigl.a` instead of `libmgl.a`.
-
-`MiniGLOpen()` and `MiniGLClose()` also take care of opening and closing the shared `minigl.library`.
-
-Alternatively, SDL1, SDL2 and SDL3 versions are available which use `minigl.library` for OpenGL/MiniGL support.
-
-## API Functions and Extensions
-
-PiStorm3D follows the classic MiniGL programming model. The current SDK headers expose the functions below through the shared-library dispatch interface as well as the corresponding static API. This is a selection, not a complete API reference. An exposed entry point does not by itself imply support for every OpenGL mode, parameter or operation on every backend.
-
-* Multitexturing: `glActiveTextureARB()`, `glClientActiveTextureARB()`, `glMultiTexCoord2fARB()` and `glMultiTexCoord2fvARB()`.
-* Vertex arrays and indexed rendering: `glVertexPointer()`, `glColorPointer()`, `glTexCoordPointer()`, `glInterleavedArrays()`, `glDrawArrays()`, `glDrawElements()`, `glMultiDrawArrays()`, `glLockArrays()` and `glUnlockArrays()`.
-* Blending and colour writes: `glBlendFunc()`, `glBlendEquation()`, `glBlendFuncSeparate()` and `glColorMask()`.
-* Texture operations: `glTexImage2D()`, `glTexSubImage2D()`, `glCopyTexImage2D()`, `glCopyTexSubImage2D()`, `glIsTexture()`, `glAreTexturesResident()` and `glPrioritizeTextures()`.
-* Texture coordinate generation: `glTexGeni()` and `glTexGenfv()`.
-* Rasterization and depth: `glPointSize()`, `glLineWidth()`, `glPolygonMode()`, `glPolygonOffset()`, `glDepthFunc()`, `glDepthMask()` and `glDepthRange()`.
-* State queries and framebuffer access: `glGetBooleanv()`, `glGetIntegerv()`, `glGetFloatv()`, `glGetDoublev()`, `glGetPointerv()`, `glReadBuffer()` and `glReadPixels()`.
-* Additional compatibility entry points: `glEdgeFlag()`, `glEdgeFlagv()`, `glEdgeFlagPointer()`, `glIndexi()`, `glIndexiv()` and `glIndexPointer()`. Their presence does not establish support for colour-index rendering or every edge-flag operation.
-
-The API also includes fog, alpha testing, texture environment controls, clipping and depth buffering.
-
-MiniGL-specific context and configuration functions include:
-
-* `mglChooseZBufferDepth(int bits)`.
-* `mglCreateContextFromWindow(struct Window *window)` for an application-owned window.
-* `mglCreateContextFromBitMap(struct BitMap *bitmap)` for an application-owned bitmap, with presentation handled by the application.
-* `mglGetWindowHandle()`, `mglGetInputWindowHandle()`, `mglResizeContext()` and `mglSwitchDisplay()`.
-* `mglSetZOffset()` for the MiniGL depth-offset convention, which is distinct from the factor/units convention of `glPolygonOffset()`.
-
-The supplied headers document that application-owned windows and bitmaps must outlive their contexts. For the PiStorm3D bitmap path, they specify a CGX-lockable bitmap with four bytes per pixel suitable for RGBA8 output; a reported depth of 24 alone does not exclude such a bitmap.
-
-See `mgl/gl.h` for declarations and static API macros, and `libraries/minigl_dispatch.h` for the shared-library API wrappers. Shared-library applications should include `<proto/minigl.h>`.
-## Building the GCC Static Library
-
-From a source checkout, run:
-
-```text
-build_lib_gcc_nolog.sh
-```
-
-This builds the static GCC PiStorm3D MiniGL library without diagnostic logging.
-
-A logging-enabled GCC build script is also included for debugging purposes.
-
-## Building minigl.library
-
-The `minigl.library` implementation is built separately.
-
-Use the Makefile contained in the corresponding `minigl.library` source directory.
-
-Applications using the shared library should link against the provided `libminigl.a` import library.
-
-## Demos and Tests
-
-The source repository's `demos/` directory contains a collection of programs used to test individual parts of the implementation.
-
-The demos cover areas such as:
-
-* basic rendering
-* texture mapping
-* depth buffering
-* blending
-* alpha testing
-* fog
-* vertex arrays
-* indexed rendering
-* multitexturing
-* clipping
-* polygon-offset testing
-* windowed rendering
-* regression and stress testing
-
-Some demos require the MiniGL data package from Aminet:
-
-https://aminet.net/dev/c/minigl_data.lha
-
-## Credits
-
-PiStorm3D was conceived and implemented by Dennis Boon.
-
-`minigl.library` was conceived and implemented by Steffen "MagicSN" Haeuser.
-
-We would like to take this opportunity to thank everyone involved in the project:
-
-* Claude Schwarz and Michal Schulz for many hints and information regarding PiStorm and Raspberry Pi hardware.
-* paraj for information about VideoCore 3D hardware.
-* Macoy Madson and Mike, the Wandering Hacker, for extensive information, documentation and examples regarding programming of the VideoCore VI V3D GPU.
-* Hans-Jörg Frieden, Thomas Frieden and Christian "Surgeon" Michael for developing MiniGL V1.2.
-* CowCat for the MiniGLQ3 changes.
-* Artur "arczi" Jarosik for supporting PiStorm3D with his games, including during the early development stages.
-* flype, Mr-Z, mbo77, vitosky70, Joacim Strand and Justin Webb for beta testing.
-* All people who donated money for PiStorm3D, especially Ben Hermans and Justin Webb for their initial substantial donations, which helped the crowdfunding campaign take off.
-* Alinea Computer and Claude for donating hardware to the project
-* Everybody who tested, reported bugs, provided information or otherwise helped the project.
-
-## License
-
-PiStorm3D is based on MiniGL V1.2.
-
-The MiniGL-derived portions of PiStorm3D, including our modifications and extensions and the incorporated MiniGLQ3 changes where applicable, are distributed under the Hyperion MiniGL Open Source License.
-
-The complete MiniGL license is included as a separate file with this distribution.
-
-PiStorm3D also contains third-party V3D code and headers which are not covered by the MiniGL license.
-
-These components retain their original copyright notices and license terms.
-
-In particular, parts of the V3D implementation contain or are derived from code by Macoy Madson, Broadcom and VMware, including code originating from or based on the Mesa V3D implementation.
-
-The corresponding copyright notices and license terms are contained in the respective source files and must be retained when redistributing those components or substantial portions of them.
-
-Other third-party components included in the source tree remain subject to their respective licenses and copyright notices.
-
-## Disclaimer
-
-PiStorm3D is provided without warranty, to the extent permitted by applicable law.
-
-The authors and contributors accept no liability for loss of data, software malfunction, system instability, hardware damage or other direct or indirect damages resulting from the use or inability to use PiStorm3D, except where such liability cannot legally be excluded.
-
-The warranty and liability provisions contained in the Hyperion MiniGL Open Source License and in the licenses of third-party components remain applicable to their respective parts of the software.
-
+Marcus Gerards. Thanks to Steffen Häuser for `minigl.library` 29.1, its
+dispatch interface and its SDK, and to Thomas Richter for Picasso96 3 and
+its Radeon driver.
