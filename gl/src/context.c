@@ -46,8 +46,9 @@
  *     which stays NULL in fullscreen. A LockBitMapTags lock held on the
  *     screen's bitmap for the whole session hangs once that window opens
  *     -- cybergraphics.library forbids library calls while a bitmap is
- *     locked -- so the bitmap is locked per frame instead (see
- *     vid_OpenDisplay's own comment).
+ *     locked, and documents the address as valid only inside the lock --
+ *     so the lock lives on the submit task and spans one render (see
+ *     MGLSubmitter).
  *   - vid_OpenWindow (windowed): opens a window on the default public
  *     screen (LockPubScreen(NULL)), as the original did, and an AllocBitMap
  *     for the drawable area -- 32-bit, unlike the original's 8-bit
@@ -62,19 +63,21 @@
  *     visible screen bitmap); windowed mode keeps the original's ClipBlit
  *     call.
  *   - Buffers[3]/NumBuffers/BufNr: the buffer count is chosen at runtime
- *     with mglChooseNumberOfBuffers, but every request gets single
- *     buffering unless the library is built with
- *     MGLV3D_DOUBLE_BUFFER_ENABLED=1 (see the g_req.numberOfBuffers
- *     declaration comment for why). When enabled:
+ *     with mglChooseNumberOfBuffers and honoured in fullscreen:
  *     1 (the default) = single buffer, no vsync. 2 or 3 = fullscreen
- *     double buffering with vsync: two AllocScreenBuffer buffers, render
- *     into the back one, wait for the render, then one ChangeScreenBuffer
- *     (the original MiniGL/src/context.c pattern). On this RTG stack that
- *     call itself waits about one refresh, so the frame rate follows the
- *     refresh rate and a frame never tears; 3 buffers would bring nothing
- *     over 2 here, so 3 means 2. mglEnableSync is accepted and has no
- *     effect: the buffer count decides. See vid_OpenDisplay's and
- *     MGLSwitchDisplay's own comments.
+ *     double buffering: two AllocScreenBuffer buffers, render into the
+ *     back one, wait for the render, then one ChangeScreenBuffer. That
+ *     call is ASYNCHRONOUS -- it asks Intuition to install the buffer and
+ *     reports completion through dbi_SafeMessage -- so the message is
+ *     collected at the START of the next frame, with that frame's CPU work
+ *     in between. The rate still follows the refresh, because a buffer
+ *     cannot be drawn into while it is displayed, and a frame never tears.
+ *     A request of 3 gets 3, and that is the configuration the asynchronous
+ *     flip pays in: the frame renders into a buffer displaced a whole flip
+ *     ago and waits for no message at all.
+ *     mglEnableSync applies to SINGLE buffering only -- with two or more the
+ *     flip already waits for a blank, and syncing again would halve the
+ *     rate. See vid_OpenDisplay's and MGLSwitchDisplay's own comments.
  *   - MGLResizeContext: the original had a separate ~170-line
  *     vid_ReopenDisplay that duplicated most of vid_OpenDisplay just to
  *     resize a live screen while preserving the Warp3D context. Here it is
@@ -207,6 +210,199 @@
  */
 #include "../../backend/hw/v3d_debug.h"
 
+#ifdef MGLV3D_FRAMEPROF
+#include <proto/timer.h>       /* ReadEClock -- resolves through TimerBase */
+/*
+ * WHERE THE FRAME GOES, with no per-frame timer call.
+ *
+ * Both GPU waits poll a register in a loop, and each iteration is a real
+ * PiStorm-bridge read, so the iteration counters already measure the waits --
+ * in units of one bridge read. ONE calibration at init converts that to
+ * microseconds; the per-frame cost is an add, so a build with this on stays
+ * fps-comparable. ReadEClock costs ~26 us a call and is not affordable per
+ * frame, which is what this arrangement avoids.
+ *
+ * Calls are counted separately from iterations because the submitter's tick
+ * usually polls the render done and releases BEFORE the application reaches
+ * MGLFlushPendingRender -- a frame that never waited must not be averaged in
+ * as a short wait.
+ *
+ * The block's own frame time comes from ONE ReadEClock per block, so every run
+ * reports its own fps and a wait in microseconds can be turned into a share of
+ * the frame without asking the application for anything. At a block of 1000
+ * that is 26 ns a frame.
+ */
+extern v3d_u32 g_mglv3d_render_wait_iterations;
+extern v3d_u32 g_mglv3d_binning_wait_iterations;
+
+static ULONG  g_fp_rwait_iters, g_fp_rwait_calls;
+static ULONG  g_fp_bwait_iters, g_fp_bwait_calls;
+static double g_fp_us_per_read;
+
+/* How much work the application actually hands the driver, from draw.c's
+ * census -- which the library build normally compiles out, so this build
+ * passes -UMGLV3D_NO_FRAME_CENSUS to get it back. Accumulated at the reset
+ * site, which runs BEFORE the report. */
+static ULONG  g_fp_draws, g_fp_verts, g_fp_maxcount;
+
+/* The timer stays open for the life of the profiler: the block clock needs it,
+ * and reopening per block would cost more than the read. Diagnostic build
+ * only, so it is released at context teardown and nowhere else. */
+static struct MsgPort      *g_fp_port;
+static struct timerequest  *g_fp_io;
+static struct Device       *g_fp_hadTimerBase;
+static ULONG                g_fp_freq;
+static struct EClockVal     g_fp_blockStart;
+static int                  g_fp_blockStarted;
+
+static double mglv3d_fp_secs_since_block(void)
+{
+	struct EClockVal now;
+	double ticks;
+
+	if (!g_fp_freq || !g_fp_blockStarted)
+		return 0.0;
+
+	ReadEClock(&now);
+	/* Both halves differenced, each cast BEFORE subtracting -- glut.c's
+	 * arithmetic, for the reasons given there. */
+	ticks = ((double)now.ev_hi - (double)g_fp_blockStart.ev_hi) * 4294967296.0
+	      + ((double)now.ev_lo - (double)g_fp_blockStart.ev_lo);
+	g_fp_blockStart = now;
+	return ticks / (double)g_fp_freq;
+}
+
+static void mglv3d_fp_calibrate(void)
+{
+	extern struct Device *TimerBase;   /* glut.c's; NULL unless GLUT ran */
+	struct EClockVal a, b;
+	ULONG i;
+	const ULONG N = 20000;
+
+	/* KEYED ON THE TIMER, NOT ON THE CALIBRATION VALUE. These statics are
+	 * per-LIBRARY and the library stays resident between games, so a second
+	 * game finds the first one's g_fp_us_per_read still set while
+	 * mglv3d_fp_close has already shut the timer -- guarding on the value
+	 * then skipped the reopen and the block clock read zero all run.
+	 * Recalibrated per context on purpose: the per-read cost has come out at
+	 * 91 ns and at 123 ns in different sessions, so the previous game's
+	 * figure is not this one's. */
+	if (g_fp_io)
+		return;
+
+	g_fp_port = CreateMsgPort();
+	if (!g_fp_port)
+		return;
+	g_fp_io = (struct timerequest *)CreateIORequest(g_fp_port,
+	                                                sizeof(struct timerequest));
+	if (!g_fp_io)
+	{
+		DeleteMsgPort(g_fp_port);
+		g_fp_port = NULL;
+		return;
+	}
+	if (OpenDevice((STRPTR)"timer.device", UNIT_MICROHZ,
+	               (struct IORequest *)g_fp_io, 0) != 0)
+	{
+		DeleteIORequest(g_fp_io);
+		DeleteMsgPort(g_fp_port);
+		g_fp_io = NULL;
+		g_fp_port = NULL;
+		return;
+	}
+
+	g_fp_hadTimerBase = TimerBase;
+	if (!TimerBase)
+		TimerBase = (struct Device *)g_fp_io->tr_node.io_Device;
+
+	g_fp_freq = ReadEClock(&a);
+	for (i = 0; i < N; ++i)
+		(void)v3d_get_render_frame_count();
+	ReadEClock(&b);
+
+	if (g_fp_freq != 0)
+	{
+		/* Both halves differenced, each cast BEFORE subtracting -- glut.c's
+		 * arithmetic, for the same reasons given there. */
+		double ticks = ((double)b.ev_hi - (double)a.ev_hi) * 4294967296.0
+		             + ((double)b.ev_lo - (double)a.ev_lo);
+		g_fp_us_per_read = 1000000.0 * ticks / (double)g_fp_freq / (double)N;
+		E(("FPROF calibration: %lu register reads, %ld ns each, eclock %lu Hz\n",
+		   (ULONG)N, (LONG)(g_fp_us_per_read * 1000.0), g_fp_freq));
+	}
+	else
+	{
+		E(("FPROF calibration: NO ECLOCK -- waits in spins only, no frame time\n"));
+	}
+
+	/* CachePreDMA costs ~70 us a call, measured over SMALL ranges, so that
+	 * figure is the trap and says nothing about the bytes. It decides whether
+	 * flush_for_dma's four calls can become one over a merged 20 MB block, so
+	 * time the same call at three lengths three orders apart. */
+	if (g_fp_freq != 0)
+	{
+		UBYTE *buf = (UBYTE *)AllocVec(4UL * 1024 * 1024, MEMF_ANY);
+		if (buf)
+		{
+			static const ULONG lens[3] = { 4096UL, 262144UL, 4194304UL };
+			ULONG k;
+
+			for (k = 0; k < 3; ++k)
+			{
+				struct EClockVal c, d;
+				ULONG len, rep;
+				double ticks;
+
+				ReadEClock(&c);
+				for (rep = 0; rep < 8; ++rep)
+				{
+					len = lens[k];
+					CachePreDMA((APTR)buf, (LONG *)&len, 0);
+				}
+				ReadEClock(&d);
+				ticks = ((double)d.ev_hi - (double)c.ev_hi) * 4294967296.0
+				      + ((double)d.ev_lo - (double)c.ev_lo);
+				E(("FPROF CachePreDMA %7lu bytes = %ld us a call\n", lens[k],
+				   (LONG)(1000000.0 * ticks / (double)g_fp_freq / 8.0)));
+			}
+			FreeVec(buf);
+		}
+	}
+
+	/* The first block's clock starts after the calibration, not before, so
+	 * none of it is charged to the block. */
+	ReadEClock(&g_fp_blockStart);
+	g_fp_blockStarted = 1;
+}
+
+static void mglv3d_fp_close(void)
+{
+	extern struct Device *TimerBase;
+
+	if (g_fp_io)
+	{
+		if (!g_fp_hadTimerBase)
+			TimerBase = NULL;
+		CloseDevice((struct IORequest *)g_fp_io);
+		DeleteIORequest(g_fp_io);
+		g_fp_io = NULL;
+	}
+	if (g_fp_port)
+	{
+		DeleteMsgPort(g_fp_port);
+		g_fp_port = NULL;
+	}
+	g_fp_blockStarted = 0;
+	g_fp_freq = 0;
+}
+#endif
+
+/* The frame submission task: timer.device for the tick that releases the
+ * bitmap lock when the application goes quiet, and alib's NewList for the
+ * two message ports. */
+#include <devices/timer.h>
+#include <inline/alib.h>
+
 
 
 extern void GLMatrixInit(GLcontext context);
@@ -228,8 +424,13 @@ int MGLDebugLevel;
 
 /* Default values for new context */
 
-/* Surgeon: bumped vertexBufferSize from 40 to 256 because of increased
- * requirement for clipping space due to buffering (MiniGL source). */
+/* Surgeon: bumped vertexBufferSize from 40 because of increased
+ * requirement for clipping space due to buffering (MiniGL source).
+ *
+ * 1024 is where it stops paying: chunk_cap is min(VertexBufferSize,
+ * MGL_MAXVERTS), so a larger value cannot widen a gather, and every
+ * game sets its own anyway. What it still buys above that is display
+ * list capacity, where overflow is silent. */
 
 /* 4096, not the original's 2048: Quake2's own texture numbers run past
  * 2048. A name at or above this size is refused (tex_NameInRange,
@@ -251,11 +452,11 @@ int MGLDebugLevel;
  * without vsync, 2 or 3 = fullscreen double buffering with vsync (see this
  * file's header comment). Windowed mode always renders single-buffer.
  *
- * DOUBLE BUFFERING IS OFF BY DEFAULT: MGLV3D_DOUBLE_BUFFER_ENABLED is 0,
- * so every request silently gets single buffering. The code is compiled
- * either way; build with -DMGLV3D_DOUBLE_BUFFER_ENABLED=1 to enable it. Why
- * off: on the Pi 4 RTG stack ChangeScreenBuffer sometimes holds a frame on
- * screen for 2-5 refreshes, so vsync mode stutters.
+ * A request of 2 or more is honoured in fullscreen, and caps the frame rate at
+ * the display's refresh: ChangeScreenBuffer waits for a blank inside the call.
+ * It waits for ONE, so a frame whose own work exceeds a refresh period takes
+ * two of them and the rate halves. mglEnableSync is refused in this mode for
+ * the same reason -- see MGLEnableSync.
  *
  * pixelDepth is accepted-but-vestigial API -- V3D always renders 32-bit
  * RGBA8, so the setter is kept only so mglChoosePixelDepth callers still
@@ -265,10 +466,6 @@ int MGLDebugLevel;
  * 8+8+8 color + 8 alpha) reports its own depth as 24, not 32, and
  * requesting SA_Depth=32 against that mode can make OpenScreenTags fail
  * with errorCode=7 (OSERR_TOODEEP). SA_Depth is the mode's real depth. */
-#ifndef MGLV3D_DOUBLE_BUFFER_ENABLED
-#define MGLV3D_DOUBLE_BUFFER_ENABLED 0
-#endif
-
 /*
  * THE PENDING REQUESTS. Every mglChoose and mglProhibit setter writes here,
  * and they all run BEFORE a context exists -- which is why these cannot live
@@ -298,7 +495,7 @@ typedef struct
  * a member cannot silently hand it another member's value. */
 #define MGL_REQUEST_DEFAULTS            \
 {                                       \
-	.vertexBufferSize  = 256,           \
+	.vertexBufferSize  = 1024,          \
 	.mtBufferSize      = 4096,          \
 	.textureBufferSize = MGL_DEF_TEXTURE_NAMES, \
 	.windowMode        = GL_FALSE,      \
@@ -381,7 +578,7 @@ static void vid_DeletePointer(struct Window *window)
  * BOTH FLUSH FIRST. Having a real window to act on means SetPointer and
  * ClearPointer really are called, and those are intuition.library calls, which
  * cybergraphics forbids while a bitmap is locked. These are public entry
- * points reachable at any moment -- a client application's VID_Shutdown clears the pointer
+ * points reachable at any moment -- glquake's VID_Shutdown clears the pointer
  * while the context is still live -- and frame pipelining can still hold the
  * lock from the last submitted frame, which in fullscreen stalls rather than
  * returning. vid_OpenDisplay and vid_CloseDisplay need no such guard: neither
@@ -430,12 +627,218 @@ void GLScissor(GLcontext context, GLint x, GLint y, GLsizei width, GLsizei heigh
 	context->backend.scissor_h = (v3d_u16)height;
 }
 
+void MGLFlushPendingRender(GLcontext context);
+static void MGLSubmitterStop(GLcontext context);
+
+/* THE HVS DISPLAY LIST, for the flip that writes its own plane pointer.
+ *
+ * SCALER_DISPLIST1 holds the offset, in longwords, of the list the HVS is
+ * showing; the card writes it (VideoCore.card chip.c) and, while its vertical
+ * blank interrupt is live, alternates between TWO copies so its handler can
+ * write the sprite position into the one not on screen. Both copies carry the
+ * plane's pixel address, so both have to be written.
+ *
+ * Little-endian, where the 68k is not. */
+#define MGL_HVS_DISPLIST1   0xf2400024UL
+#define MGL_HVS_DISPLIST    0xf2404000UL
+#define MGL_HVS_WORDS       24          /* searched for the address word */
+
+static ULONG mgl_hvs_rd(ULONG addr)
+{
+	ULONG v = *(volatile ULONG *)addr;
+
+	return ((v & 0x000000FFUL) << 24) | ((v & 0x0000FF00UL) << 8)
+	     | ((v & 0x00FF0000UL) >> 8)  | ((v & 0xFF000000UL) >> 24);
+}
+
+static void mgl_hvs_wr(ULONG addr, ULONG v)
+{
+	*(volatile ULONG *)addr =
+		  ((v & 0x000000FFUL) << 24) | ((v & 0x0000FF00UL) << 8)
+		| ((v & 0x00FF0000UL) >> 8)  | ((v & 0xFF000000UL) >> 24);
+}
+
+/* Finds the list copies and the index of the plane's address word, by looking
+ * for the word that ALREADY holds the buffer on display. Called once, right
+ * after the show-each-buffer dance, where Buffers[0] is displayed and
+ * BufVmembase[0] is known.
+ *
+ * Nothing here is assumed: the index is 6 on a scaled screen and 5 on a native
+ * one, and the offsets come from the card's buddy allocator, so they differ
+ * from session to session. A failure to match leaves hvsLists 0, and the flip
+ * keeps calling ChangeScreenBuffer. */
+static void mgl_FindPlaneWord(GLcontext context)
+{
+	ULONG want = 0xc0000000UL | context->BufVmembase[0];
+	int   tries, w, i;
+
+	context->hvsLists = 0;
+	context->hvsAddrWord = 0;
+
+	/* Both copies, which only show up either side of a blank. */
+	for (tries = 0; tries < 8 && context->hvsLists < 2; tries++)
+	{
+		ULONG off = mgl_hvs_rd(MGL_HVS_DISPLIST1);
+		int   have = 0;
+
+		for (i = 0; i < context->hvsLists; i++)
+			if (context->hvsList[i] == off)
+				have = 1;
+		if (!have)
+			context->hvsList[context->hvsLists++] = off;
+		WaitTOF();
+	}
+
+	/* The word that names the displayed buffer, and only the copies where it
+	 * does. Another screen's list can be shown during the sampling above, and
+	 * its offset must not be kept: the pool is shared, so writing into a plane
+	 * that is not ours would corrupt that screen. */
+	for (w = 0; w < MGL_HVS_WORDS; w++)
+	{
+		ULONG mine[2];
+		int   n = 0;
+
+		for (i = 0; i < context->hvsLists; i++)
+			if (mgl_hvs_rd(MGL_HVS_DISPLIST
+			               + (context->hvsList[i] + w) * 4) == want)
+				mine[n++] = context->hvsList[i];
+
+		if (n > 0)
+		{
+			for (i = 0; i < n; i++)
+				context->hvsList[i] = mine[i];
+			context->hvsLists = n;
+			context->hvsAddrWord = w;
+			break;
+		}
+	}
+
+	if (!context->hvsAddrWord)
+	{
+		context->hvsLists = 0;
+		D(("vid_OpenDisplay: no HVS plane word matches %lx -- flips stay with ChangeScreenBuffer\n",
+		   (ULONG)want));
+	}
+	else
+		D(("vid_OpenDisplay: HVS plane word +%ld in %ld list(s)\n",
+		   (LONG)context->hvsAddrWord, (LONG)context->hvsLists));
+}
+
+/* Show the frame before this one rather than the one just submitted, so the
+ * flip costs no render wait. One frame of latency; 0 restores the in-step
+ * flip without reverting anything. */
+#ifndef MGLV3D_FLIP_ONE_BEHIND
+#define MGLV3D_FLIP_ONE_BEHIND 1
+#endif
+
+/*
+ * VideoCore.card below 2.0 has no vertical blank interrupt, so rtg.library
+ * serves its double-buffer list and the tasks in WaitBOVP/WaitTOF through the
+ * card's WaitVerticalSync, which spins the HVS line counter over the PiStorm
+ * bridge and burns up to a field per wait. On such a card sync and
+ * multi-buffering are FORCED OFF -- mglEnableSync and mglChooseNumberOfBuffers
+ * cannot ask for them back, because the two places that honour those requests
+ * both consult this.
+ *
+ * Read once from the library list without opening the card. Anything other
+ * than a version of 2 or more counts as old, a card that is not there
+ * included: single-buffered without sync is the configuration that always
+ * works, so it is the safe answer when the version cannot be had.
+ */
+static int mglv3d_CardHasVBlankIrq(void)
+{
+	static int s_cached = -1;
+
+	if (s_cached < 0)
+	{
+		struct Library *card;
+		LONG ver = -1;
+
+		Forbid();
+		card = (struct Library *)FindName(&SysBase->LibList,
+		                                  (STRPTR)"VideoCore.card");
+		if (card)
+			ver = (LONG)card->lib_Version;
+		Permit();
+
+		s_cached = (ver >= 2) ? 1 : 0;
+
+		/* An old card is a configuration, not a fault, so this is D() and a
+		 * shipping build clamps silently. A logging build prints what was
+		 * actually read, which is what tells -1 -- the card not in the
+		 * library list -- apart from a genuinely old one. */
+		if (!s_cached)
+			D(("MiniGLV3D: VideoCore.card version %ld (<2, or not found) -- "
+			   "sync and multi-buffering forced off\n", ver));
+	}
+
+	return s_cached;
+}
+
+/* DoSync is what the application asked for; SyncWait is whether the frame
+ * actually waits.
+ *
+ * ONLY SINGLE BUFFERING WAITS. Two buffers or more already wait for a blank
+ * inside the flip, so honouring mglEnableSync there as well syncs twice per
+ * frame and halves the rate. Fullscreen only, too: a window is presented with
+ * a blit and has no viewport of its own.
+ *
+ * Called from every path that changes DoSync or the buffer count -- all of
+ * them cold -- so the frame reads one boolean. */
+static void mgl_ResolveSyncWait(GLcontext context)
+{
+	context->SyncWait = (context->DoSync
+	                     && mglv3d_CardHasVBlankIrq()
+	                     && context->NumBuffers < 2
+	                     && context->v3dScreen != NULL
+	                     && context->v3dBitMap == NULL) ? GL_TRUE : GL_FALSE;
+
+	/* Buffering WITHOUT sync: write the plane pointer and carry on, which
+	 * tears and does not wait. Only where the layout was found -- otherwise
+	 * the flip goes through ChangeScreenBuffer and is synced whatever was
+	 * asked for, because that call has no unsynced form. */
+	context->ImmediateFlip = (context->NumBuffers >= 2
+	                          && !context->DoSync
+	                          && context->hvsAddrWord != 0
+	                          && !context->hvsLost) ? GL_TRUE : GL_FALSE;
+
+	/* Showing the frame before this one needs a third buffer to render into,
+	 * and only our own plane write gains anything: ChangeScreenBuffer is
+	 * refresh-locked, so there is no render wait to hide behind it. */
+	context->FlipBehind = (MGLV3D_FLIP_ONE_BEHIND
+	                       && context->NumBuffers == 3
+	                       && context->ImmediateFlip) ? GL_TRUE : GL_FALSE;
+}
+
 static void vid_CloseDisplay(GLcontext context, GLboolean keep_backend)
 {
+	/* The submit task goes before the display does: collect whatever frame is
+	 * in flight -- which is what releases the lock it holds, inside the task
+	 * -- and then wind the task down. Both are no-ops on the vid_OpenDisplay
+	 * failure path, where no task exists yet. */
+	MGLFlushPendingRender(context);
+	MGLSubmitterStop(context);
+
+#ifdef MGLV3D_FRAMEPROF
+	mglv3d_fp_close();
+#endif
+
 	if (context->bitmapLock)
 	{
 		UnLockBitMap(context->bitmapLock);
 		context->bitmapLock = NULL;
+	}
+
+	/* Outstanding flips name buffers that are about to be freed, so every one
+	 * of them is collected before they are. */
+	if (context->dbufPort)
+	{
+		while (context->flipsOut > 0)
+		{
+			WaitPort(context->dbufPort);
+			while (context->flipsOut > 0 && GetMsg(context->dbufPort) != NULL)
+				context->flipsOut--;
+		}
 	}
 
 	/* Double buffering: put Buffers[0] (the screen's own bitmap) back on
@@ -447,10 +850,15 @@ static void vid_CloseDisplay(GLcontext context, GLboolean keep_backend)
 	 * Buffers[1] is on display exactly when BufNr is 0. */
 	if (context->Buffers[0])
 	{
-		if (context->Buffers[1] && context->BufNr == 0)
+		/* ONE attempt, not a retry loop: FALSE means Intuition will not swap
+		 * buffers right now because menus or gadgets are active, so looping
+		 * would spin for as long as that lasts. The restore is tidiness --
+		 * intuition.doc says the original buffer need not be put back before
+		 * freeing -- so a refusal is not worth waiting for. */
+		if (context->ShownNr != 0)
 		{
 			context->Buffers[0]->sb_DBufInfo->dbi_SafeMessage.mn_ReplyPort = NULL;
-			while (!ChangeScreenBuffer(context->v3dScreen, context->Buffers[0]));
+			(void)ChangeScreenBuffer(context->v3dScreen, context->Buffers[0]);
 		}
 		FreeScreenBuffer(context->v3dScreen, context->Buffers[0]);
 		context->Buffers[0] = NULL;
@@ -460,8 +868,23 @@ static void vid_CloseDisplay(GLcontext context, GLboolean keep_backend)
 		FreeScreenBuffer(context->v3dScreen, context->Buffers[1]);
 		context->Buffers[1] = NULL;
 	}
+	if (context->Buffers[2])
+	{
+		FreeScreenBuffer(context->v3dScreen, context->Buffers[2]);
+		context->Buffers[2] = NULL;
+	}
 	context->NumBuffers = 0;
 	context->BufNr = 0;
+	context->ShownNr = 0;
+
+	if (context->dbufPort)
+	{
+		DeleteMsgPort(context->dbufPort);
+		context->dbufPort = NULL;
+	}
+
+	/* Single-buffered again, so an enabled mglEnableSync waits once more. */
+	mgl_ResolveSyncWait(context);
 
 	/* keep_backend (MGLResizeContext): the textures and the backend, with
 	 * all its render state, survive; v3d_context_resize reallocates only the
@@ -632,7 +1055,7 @@ static GLboolean vid_OpenDisplay(GLcontext context, int w, int h, GLboolean keep
 				break;
 			}
 
-			E(("vid_OpenDisplay: OpenScreenTags SA_Depth=%ld FAILED, modeID=%08lx errorCode=%ld\n",
+			D(("vid_OpenDisplay: OpenScreenTags SA_Depth=%ld FAILED, modeID=%08lx errorCode=%ld\n",
 			   (LONG)tries[i], (ULONG)modeID, (LONG)errorCode));
 
 			if (errorCode != OSERR_TOODEEP)
@@ -683,51 +1106,91 @@ static GLboolean vid_OpenDisplay(GLcontext context, int w, int h, GLboolean keep
 	 * Buffers[1] is a second, same-size bitmap. BufNr=1: the first frame
 	 * renders into Buffers[1] while Buffers[0] stays on display.
 	 *
-	 * The dbi_SafeMessage reply port stays NULL (MGLSwitchDisplay sets it
-	 * before every flip): ChangeScreenBuffer completes the swap inside the
-	 * call on this RTG stack, with or without reply ports, so there is
-	 * nothing to wait for afterwards.
+	 * A third buffer is allocated when one was asked for, and it is what makes
+	 * the asynchronous flip worth having: the SafeMessage for a buffer arrives
+	 * a field after the swap, so with only two buffers the frame has nowhere to
+	 * render while it waits for one. With three it renders into a buffer
+	 * displaced a whole flip ago and waits for nothing.
 	 *
 	 * If either buffer can't be allocated, carry on single-buffered rather
 	 * than failing the whole context -- MGLResizeContext ignores this
 	 * function's result, and a game that runs without vsync beats one that
 	 * doesn't start.
 	 *
-	 * Off by default: never taken unless built with
-	 * MGLV3D_DOUBLE_BUFFER_ENABLED=1 (see the g_req.numberOfBuffers
-	 * declaration comment). */
-	if (MGLV3D_DOUBLE_BUFFER_ENABLED && g_req.numberOfBuffers >= 2)
+	 * Fullscreen only: windowed mode renders single-buffer whatever was
+	 * asked for. */
+	if (g_req.numberOfBuffers >= 2 && mglv3d_CardHasVBlankIrq())
 	{
 		context->Buffers[0] = AllocScreenBuffer(context->v3dScreen, NULL, SB_SCREEN_BITMAP);
 		if (context->Buffers[0])
 			context->Buffers[1] = AllocScreenBuffer(context->v3dScreen, NULL, 0);
+		/* A third only if asked for, and its failure is not fatal: two is a
+		 * working configuration, so fall back to it rather than to one. */
+		if (context->Buffers[1] && g_req.numberOfBuffers >= 3)
+			context->Buffers[2] = AllocScreenBuffer(context->v3dScreen, NULL, 0);
 
 		if (context->Buffers[0] && context->Buffers[1])
 		{
 			struct RastPort backrp;
+			int b;
+
+			context->NumBuffers = context->Buffers[2] ? 3 : 2;
 
 			/* AllocScreenBuffer's own bitmap isn't guaranteed clear, and a
 			 * first frame that loads color instead of clearing would show
 			 * whatever that memory held. The original cleared every buffer
 			 * at open too (MiniGL/src/context.c:584-592). Nothing is locked
-			 * here, so this library call is allowed. */
+			 * here, so this library call is allowed. Buffers[0] is the
+			 * screen's own and already displayed. */
 			InitRastPort(&backrp);
-			backrp.BitMap = context->Buffers[1]->sb_BitMap;
-			FillPixelArray(&backrp, 0, 0, (UWORD)context->v3dScreen->Width,
-				(UWORD)context->v3dScreen->Height, 0x00000000);
+			for (b = 1; b < context->NumBuffers; b++)
+			{
+				backrp.BitMap = context->Buffers[b]->sb_BitMap;
+				FillPixelArray(&backrp, 0, 0, (UWORD)context->v3dScreen->Width,
+					(UWORD)context->v3dScreen->Height, 0x00000000);
+			}
 
-			context->NumBuffers = 2;
+			/* THE PORT ONLY AT THREE BUFFERS OR MORE. With the port the flip is
+			 * asynchronous and its SafeMessage arrives a field after the swap; a
+			 * two-buffer frame has nowhere to render while it waits for one, so it
+			 * pays a field the synchronous call spends inside itself and the rate
+			 * halves. Three buffers have somewhere to go, and wait for nothing.
+			 *
+			 * No port leaves mn_ReplyPort NULL and the flip synchronous, which is
+			 * the right answer for two and an acceptable one for three, so a
+			 * failure here is not worth refusing the display for. */
+			context->flipsOut = 0;
+			context->BufRenderPending[0] = GL_FALSE;
+			context->BufRenderPending[1] = GL_FALSE;
+			context->BufRenderPending[2] = GL_FALSE;
+			context->PendingShow = -1;
+			context->hvsLost = GL_FALSE;
+			if (context->NumBuffers >= 3)
+			{
+				context->dbufPort = CreateMsgPort();
+				if (!context->dbufPort)
+					D(("vid_OpenDisplay: no flip port -- ChangeScreenBuffer stays synchronous\n"));
+			}
+
 			context->BufNr = 1;
-			D(("vid_OpenDisplay: double buffering (%ld requested, 2 used)\n", (LONG)g_req.numberOfBuffers));
+			context->ShownNr = 0;
+			mgl_ResolveSyncWait(context);
+			D(("vid_OpenDisplay: %ld buffers (%ld requested)\n",
+			   (LONG)context->NumBuffers, (LONG)g_req.numberOfBuffers));
 		}
 		else
 		{
-			E(("vid_OpenDisplay: AllocScreenBuffer failed (0=%lx 1=%lx) -- continuing single-buffered\n",
+			D(("vid_OpenDisplay: AllocScreenBuffer failed (0=%lx 1=%lx) -- continuing single-buffered\n",
 			   (ULONG)context->Buffers[0], (ULONG)context->Buffers[1]));
 			if (context->Buffers[0])
 			{
 				FreeScreenBuffer(context->v3dScreen, context->Buffers[0]);
 				context->Buffers[0] = NULL;
+			}
+			if (context->Buffers[2])
+			{
+				FreeScreenBuffer(context->v3dScreen, context->Buffers[2]);
+				context->Buffers[2] = NULL;
 			}
 		}
 	}
@@ -789,6 +1252,71 @@ static GLboolean vid_OpenDisplay(GLcontext context, int w, int h, GLboolean keep
 			 * otherwise -- blank it the same way, matching the original
 			 * "no visible pointer in fullscreen" behavior. */
 			vid_Pointer(context->inputWindow);
+		}
+	}
+
+	/* Seed vmembase/bprow, exactly as vid_OpenWindow and vid_AdoptBitMap do:
+	 * the first frame's render CL is built before any lock has happened, and
+	 * the submit task verifies the pair inside its own lock every frame. Probe
+	 * only, never held. */
+	{
+		struct BitMap *seed = (context->NumBuffers >= 2)
+			? context->Buffers[context->BufNr]->sb_BitMap
+			: context->v3dScreen->RastPort.BitMap;
+		APTR probe = LockBitMapTags(seed,
+			LBMI_BYTESPERROW, (ULONG)&context->bprow,
+			LBMI_BASEADDRESS, (ULONG)&context->vmembase,
+			TAG_DONE);
+
+		if (!probe)
+		{
+			E(("vid_OpenDisplay: seed LockBitMapTags failed\n"));
+			goto Duh;
+		}
+		UnLockBitMap(probe);
+
+		/* Both buffers' pairs, so the flip needs no lock of its own. */
+		if (context->NumBuffers >= 2)
+		{
+			int b;
+
+			/* A ScreenBuffer's base is not settled until CGX has had to display
+			 * it: AllocScreenBuffer can hand back a system-RAM bitmap, promoted
+			 * into video memory on first use, so reading the pair at allocation
+			 * caches an address the GPU never writes to. Show each one first --
+			 * one refresh each, once -- ending on Buffers[0], which ShownNr 0
+			 * says is the displayed one. */
+			for (b = context->NumBuffers - 1; b >= 0; b--)
+			{
+				context->Buffers[b]->sb_DBufInfo->dbi_SafeMessage.mn_ReplyPort = NULL;
+				ChangeScreenBuffer(context->v3dScreen, context->Buffers[b]);
+			}
+
+			for (b = 0; b < context->NumBuffers; b++)
+			{
+				APTR p = LockBitMapTags(context->Buffers[b]->sb_BitMap,
+					LBMI_BYTESPERROW, (ULONG)&context->BufBprow[b],
+					LBMI_BASEADDRESS, (ULONG)&context->BufVmembase[b],
+					TAG_DONE);
+				if (!p)
+				{
+					E(("vid_OpenDisplay: buffer %ld LockBitMapTags failed\n", (LONG)b));
+					goto Duh;
+				}
+				UnLockBitMap(p);
+			}
+
+			/* One source for the pair, so the first frame cannot disagree with
+			 * every frame after it: the seed probe above proves the bitmap is
+			 * lockable and serves single buffering, but double buffering takes
+			 * the same cache entry the flip will. */
+			context->vmembase = context->BufVmembase[context->BufNr];
+			context->bprow    = context->BufBprow[context->BufNr];
+
+			/* Buffers[0] is on display and its base is known, which is what
+			 * the search matches against. */
+			mgl_FindPlaneWord(context);
+			mgl_ResolveSyncWait(context);
 		}
 	}
 
@@ -1227,8 +1755,7 @@ void mglChooseTextureBufferSize(int size)
 void mglChooseNumberOfBuffers(int number)
 {
 	/* Takes effect at the next MGLCreateContext/MGLResizeContext -- see the
-	 * g_req.numberOfBuffers declaration comment above. Has no effect unless
-	 * built with MGLV3D_DOUBLE_BUFFER_ENABLED=1. */
+	 * g_req.numberOfBuffers declaration comment above. Fullscreen only. */
 	g_req.numberOfBuffers = number;
 }
 
@@ -1492,6 +2019,487 @@ static GLboolean s_mglv3d_frame_dropped_pending_compare = GL_FALSE;
 static APTR  s_window_dma_addr = NULL;
 static ULONG s_window_dma_len  = 0;
 
+/* ===================== FRAME SUBMISSION TASK =====================
+ *
+ * CyberGraphX states three rules for a bitmap lock: hold it a short time,
+ * never longer than one frame, and make no library call inside it --
+ * LBMI_BASEADDRESS is "ONLY VALID INSIDE OF THE LOCK/UNLOCKBITMAP CALL"
+ * (cybergraphics.doc/LockBitMapTagList). While one is held every other display
+ * user -- Intuition's pointer, console.device -- waits for it, so an unbounded
+ * hold takes the whole machine: no Guru, no way back to Workbench.
+ *
+ * THE LOCK IS TAKEN ON THE APPLICATION'S TASK, in gl_FramePresent, and that is
+ * load-bearing: a lock held by a DIFFERENT task blocks this task's own library
+ * calls -- a screen-RastPort overlay, an Intuition call, a console write -- for
+ * as long as it is held, which measures a 3x frame-rate loss on a demo that
+ * draws an overlay right after presenting. Both submits stay here too, so the
+ * task is never between the application and the GPU. Binning's wait in
+ * particular: moved to a second task at the same priority it time-slices
+ * against the work the frame-pipelining overlap exists to allow, ~10% fps.
+ *
+ * THE TASK RELEASES, and that is its whole job. It polls BFC/RFC off a
+ * timer.device tick, ONE register read per wake, and unlocks the instant the
+ * render is done. There is no V3D interrupt on the Amiga side -- this driver
+ * polls where the kernel takes an IRQ -- so a timed poll is the only way to
+ * notice completion without spinning. MGLFlushPendingRender releases as well,
+ * on the application's task, and MGLSubmitterRelease claims the handle under
+ * Forbid so whichever reaches it first unlocks exactly once.
+ *
+ * At speed the application wins that race every frame: its next GL call lands
+ * well inside one tick. So the tick matters only for an application that STOPS
+ * calling GL, and a stranded lock is impossible either way -- every drop path
+ * leaves the handle claimable rather than owned.
+ *
+ * MGLSUBMIT_TICK_US bounds how long the lock LINGERS past the render for such
+ * an application, not how long anything waits for it. Wakeups per frame are
+ * 1 + render/tick, the tick re-arming only while the render runs, so a LONG
+ * interval is the cheap one and nothing on the fast path ever reaches it.
+ *
+ * The render CL carries the framebuffer address, filled from
+ * context->vmembase/bprow as last confirmed under a lock.
+ * mgl_AcquireRenderLock re-reads both inside the new lock and drops the frame
+ * if either moved, so the GPU is never pointed at an address the bitmap has
+ * left.
+ *
+ * Why a bare Task is enough: the submits are memory-mapped bridge accesses
+ * needing no library base, the lock uses CyberGfxBase which is a library
+ * global (built with neither -fbaserel nor -resident, so globals need no
+ * per-task base register), and kprintf is RawDoFmt with SysBase read from
+ * location 4. Nothing on the path wants a Process or per-task CRT state.
+ */
+
+#define MGLSUBMIT_STACK   16384
+#define MGLSUBMIT_TICK_US 4000
+
+enum { MGLSUB_COLLECT = 0, MGLSUB_STOP };
+
+struct MGLSubmitter
+{
+	struct Task *       task;
+	APTR                stack;
+	struct Task *       owner;      /* posts requests, waits for replies */
+	struct MsgPort *    cmdPort;    /* on the task's stack; valid once started */
+	struct MsgPort      replyPort;
+	struct Message      msg;        /* ONE request in flight, never two */
+	GLcontext           context;
+	volatile GLboolean  started;
+	volatile int        phase;
+	BYTE                replySig;
+	BYTE                readySig;
+	BYTE                deathSig;
+	BYTE                pollSig;    /* task's own; raised by the owner */
+
+	/* Request: written by the owner before PutMsg, read by the task after. */
+	struct BitMap *     bm;
+	v3d_address         rndStart, rndEnd;
+	ULONG               wantVmembase;
+	ULONG               wantBprow;
+
+	/* In flight between LOCK and the release. lastFrame and polling are
+	 * written by the owner after it submits, read by the task on its tick. */
+	APTR                lock;
+	volatile v3d_u8     lastFrame;
+	volatile GLboolean  polling;
+	GLboolean           armed;
+	v3d_wait_result     result;
+
+	struct MsgPort *    timerPort;
+	struct timerequest *timerIO;
+};
+
+static void MGLSubmitterArm(struct MGLSubmitter *s)
+{
+	if (!s->timerIO || s->armed)
+		return;
+	s->timerIO->tr_node.io_Command = TR_ADDREQUEST;
+	s->timerIO->tr_time.tv_secs    = 0;
+	s->timerIO->tr_time.tv_micro   = MGLSUBMIT_TICK_US;
+	SendIO((struct IORequest *)s->timerIO);
+	s->armed = GL_TRUE;
+}
+
+static void MGLSubmitterDisarm(struct MGLSubmitter *s)
+{
+	if (!s->timerIO || !s->armed)
+		return;
+	AbortIO((struct IORequest *)s->timerIO);
+	WaitIO((struct IORequest *)s->timerIO);
+	while (GetMsg(s->timerPort) != NULL)
+		;
+	s->armed = GL_FALSE;
+}
+
+/* The render is over (or has failed): let the display go. Called from BOTH
+ * tasks -- the application at its next GL call, the submitter off its tick --
+ * so the handle is claimed under Forbid and whoever gets it unlocks it once.
+ * Neither caller is an interrupt, so Forbid is the right exclusion here. */
+static void MGLSubmitterRelease(struct MGLSubmitter *s, v3d_wait_result wr)
+{
+	APTR lock;
+
+	Forbid();
+	lock       = s->lock;
+	s->lock    = NULL;
+	s->polling = GL_FALSE;
+	Permit();
+
+	if (!lock)
+		return;             /* the other side got there first; its result stands */
+
+	if (s_window_dma_len)
+	{
+		/* The Post for a window render's Pre (see s_window_dma_addr): after
+		 * the write, still inside the lock. */
+		ULONG len = s_window_dma_len;
+		CachePostDMA(s_window_dma_addr, &len, 0);
+		s_window_dma_len = 0;
+	}
+
+	UnLockBitMap(lock);
+	s->result = wr;
+
+	if (wr != v3d_wait_result_success)
+	{
+		E(("MGLSubmitter: render wait FAILED, result=%ld (0=success,1=error,2=timeout)\n",
+		   (LONG)wr));
+		/* Sticky, for a host that would rather exit than soft-lock -- see
+		 * g_mglv3d_last_render_wait_result's own comment above. */
+		g_mglv3d_last_render_wait_result = (int)wr;
+	}
+}
+
+/* Lock the render target and confirm it has not moved. Runs on the
+ * APPLICATION's task, which is the whole point: a lock held by another task
+ * blocks every library call this task makes before its next GL call. The
+ * submitter task only ever releases. */
+static GLboolean mgl_AcquireRenderLock(struct MGLSubmitter *s)
+{
+	GLcontext context = s->context;
+	ULONG     base    = 0;
+	ULONG     bprow   = 0;
+
+	s->result = v3d_wait_result_success;
+
+	s->lock = LockBitMapTags(s->bm,
+		LBMI_BYTESPERROW, (ULONG)&bprow,
+		LBMI_BASEADDRESS, (ULONG)&base,
+		TAG_DONE);
+	if (!s->lock)
+	{
+		E_FEW(("MGLSubmitter: LockBitMapTags failed -- frame dropped\n"));
+		g_mglv3d_frames_dropped++;
+		s->result = v3d_wait_result_error_detected;
+		return GL_FALSE;
+	}
+
+	if (base != s->wantVmembase || bprow != s->wantBprow)
+	{
+		/* The render CL already holds the old pair. Keep the new one for the
+		 * next frame to build from and drop this frame, rather than let the
+		 * GPU write where the bitmap no longer is. */
+		E_FEW(("MGLSubmitter: render target moved (%lx/%lu -> %lx/%lu) -- frame dropped\n",
+		   (ULONG)s->wantVmembase, (ULONG)s->wantBprow, base, bprow));
+		context->vmembase = base;
+		context->bprow    = bprow;
+		if (context->NumBuffers >= 2)
+		{
+			/* s->bm is Buffers[BufNr]'s bitmap, so this is that entry. */
+			context->BufVmembase[context->BufNr] = base;
+			context->BufBprow[context->BufNr]    = bprow;
+		}
+		UnLockBitMap(s->lock);
+		s->lock = NULL;
+		g_mglv3d_frames_dropped++;
+		s->result = v3d_wait_result_error_detected;
+		return GL_FALSE;
+	}
+
+	return GL_TRUE;
+}
+
+/* Teardown only: MGLSubmitterStop must never leave the display locked, whatever
+ * state the frame was in. The per-frame collect is the application's own, in
+ * MGLFlushPendingRender -- it holds the lock, so it needs no message. */
+static void MGLSubmitterCollect(struct MGLSubmitter *s)
+{
+	if (!s->lock)
+		return;             /* already released; result stands */
+
+	if (!s->polling)
+	{
+		/* Locked with nothing submitted behind it: release without waiting on
+		 * a frame counter that was never set. */
+		MGLSubmitterRelease(s, v3d_wait_result_success);
+		return;
+	}
+
+	MGLSubmitterRelease(s, v3d_wait_render_timeout(s->lastFrame));
+}
+
+/* One register read, off the tick. */
+static void MGLSubmitterTick(struct MGLSubmitter *s)
+{
+	int r;
+
+	/* polling is FALSE between the LOCK reply and the owner's submit: the
+	 * lock is held but no render is behind it yet, so there is nothing to
+	 * poll and releasing would hand the bitmap back mid-handover. */
+	if (!s->lock || !s->polling)
+		return;
+
+	r = v3d_poll_render(s->lastFrame);
+	if (r == 0)
+	{
+		MGLSubmitterArm(s);
+		return;
+	}
+	MGLSubmitterRelease(s, (r == 1) ? v3d_wait_result_success
+	                                : v3d_wait_result_error_detected);
+}
+
+static void MGLSubmitterEntry(void)
+{
+	struct Task *        me = FindTask(NULL);
+	struct MGLSubmitter *s  = (struct MGLSubmitter *)me->tc_UserData;
+	struct MsgPort       port;
+	struct Task *        owner;
+	ULONG                death;
+	ULONG                timerMask = 0;
+	ULONG                pollMask  = 0;
+	BYTE                 sig;
+
+	sig = AllocSignal(-1);
+	if (sig != -1)
+	{
+		port.mp_Node.ln_Name = NULL;
+		port.mp_Node.ln_Pri  = 0;
+		port.mp_Node.ln_Type = NT_MSGPORT;
+		port.mp_Flags        = PA_SIGNAL;
+		port.mp_SigBit       = sig;
+		port.mp_SigTask      = me;
+		NewList(&port.mp_MsgList);
+
+		/* Both belong to this task: CreateMsgPort allocates the signal for
+		 * whoever calls it. Without the timer the lock is simply held until
+		 * the application asks, which is the old behaviour, so a failure here
+		 * is worth a line but not worth refusing to run. */
+		s->timerPort = CreateMsgPort();
+		if (s->timerPort)
+			s->timerIO = (struct timerequest *)CreateIORequest(s->timerPort,
+			                                  sizeof(struct timerequest));
+		if (s->timerIO && OpenDevice((STRPTR)"timer.device", UNIT_MICROHZ,
+		                             (struct IORequest *)s->timerIO, 0) != 0)
+		{
+			DeleteIORequest((APTR)s->timerIO);
+			s->timerIO = NULL;
+		}
+		if (!s->timerIO)
+			E(("MGLSubmitter: no timer.device -- the bitmap lock will be held until the application asks\n"));
+		else
+			timerMask = 1L << s->timerPort->mp_SigBit;
+
+		/* The owner raises this after it submits a render, so the task starts
+		 * polling without a message and without blocking the owner. */
+		s->pollSig = AllocSignal(-1);
+		if (s->pollSig == -1)
+			E(("MGLSubmitter: no poll signal -- the lock waits for the application\n"));
+		else
+			pollMask = 1L << s->pollSig;
+
+		s->cmdPort = &port;      /* before started, which the owner waits on */
+		s->started = GL_TRUE;
+		Signal(s->owner, 1L << s->readySig);
+
+		for (;;)
+		{
+			struct Message *m;
+			ULONG           sigs = Wait((1L << sig) | timerMask | pollMask);
+
+			if (timerMask && (sigs & timerMask))
+			{
+				while (GetMsg(s->timerPort) != NULL)
+					;
+				s->armed = GL_FALSE;
+				MGLSubmitterTick(s);
+			}
+
+			/* A render has just been submitted: poll it once now, in case it
+			 * is already done, and arm the tick if it is not. */
+			if (pollMask && (sigs & pollMask))
+				MGLSubmitterTick(s);
+
+			while ((m = GetMsg(&port)) != NULL)
+			{
+				/* COLLECT and STOP both mean the same thing now: leave
+				 * nothing locked. */
+				MGLSubmitterCollect(s);
+				ReplyMsg(m);
+			}
+
+			if (s->phase == MGLSUB_STOP)
+				break;
+		}
+
+		MGLSubmitterDisarm(s);
+		if (s->timerIO)
+		{
+			CloseDevice((struct IORequest *)s->timerIO);
+			DeleteIORequest((APTR)s->timerIO);
+		}
+		if (s->timerPort)
+			DeleteMsgPort(s->timerPort);
+	}
+	else
+	{
+		/* No signal left in this task, so there is nothing to build a port
+		 * on. The owner sees cmdPort NULL and retires us. */
+		E(("MGLSubmitterEntry: AllocSignal failed -- submit task giving up\n"));
+		s->started = GL_TRUE;    /* cmdPort stays NULL: the owner gives up */
+		Signal(s->owner, 1L << s->readySig);
+	}
+
+	/* The owner frees this struct the moment the death signal arrives, so both
+	 * fields are read BEFORE the signal and nothing is touched after it.
+	 * Forbid keeps this task from being switched out in between, so RemTask is
+	 * reached with certainty. */
+	owner = s->owner;
+	death = 1L << s->deathSig;
+	Forbid();
+	Signal(owner, death);
+	RemTask(NULL);
+}
+
+static void MGLSubmitterStop(GLcontext context);
+
+/* Created on the first present rather than at display open, so every context
+ * shape -- fullscreen, windowed, adopted window, adopted bitmap -- gets one
+ * from the same place. The owner is whichever task presents first. */
+static GLboolean MGLSubmitterStart(GLcontext context)
+{
+	struct MGLSubmitter *s;
+
+	if (context->submitter)
+	{
+		if (context->submitter->cmdPort)
+			return GL_TRUE;
+
+		/* Created but gave up before publishing its port, which only
+		 * MGLSubmitterEntry's AllocSignal failure does. Nothing clears a
+		 * submitter in that state, so every later frame is refused -- hence
+		 * the report, which is the only sign the caller gets. */
+		E_FEW(("MGLSubmitterStart: submit task has no command port\n"));
+		return GL_FALSE;
+	}
+
+	s = (struct MGLSubmitter *)AllocVec(sizeof(struct MGLSubmitter),
+	                                    MEMF_PUBLIC | MEMF_CLEAR);
+	if (!s)
+		return GL_FALSE;
+
+	s->replySig = -1;
+	s->readySig = -1;
+	s->deathSig = -1;
+	s->pollSig  = -1;
+	s->context  = context;
+	s->owner    = FindTask(NULL);
+	s->stack    = AllocVec(MGLSUBMIT_STACK, MEMF_PUBLIC | MEMF_CLEAR);
+	s->task     = (struct Task *)AllocVec(sizeof(struct Task),
+	                                      MEMF_PUBLIC | MEMF_CLEAR);
+	s->replySig = AllocSignal(-1);
+	s->readySig = AllocSignal(-1);
+	s->deathSig = AllocSignal(-1);
+
+	if (!s->stack || !s->task ||
+	    s->replySig == -1 || s->readySig == -1 || s->deathSig == -1)
+	{
+		E(("MGLSubmitterStart: out of memory or signals\n"));
+		if (s->replySig != -1) FreeSignal(s->replySig);
+		if (s->readySig != -1) FreeSignal(s->readySig);
+		if (s->deathSig != -1) FreeSignal(s->deathSig);
+		if (s->task)  FreeVec(s->task);
+		if (s->stack) FreeVec(s->stack);
+		FreeVec(s);
+		return GL_FALSE;
+	}
+
+	s->replyPort.mp_Node.ln_Type = NT_MSGPORT;
+	s->replyPort.mp_Flags        = PA_SIGNAL;
+	s->replyPort.mp_SigBit       = s->replySig;
+	s->replyPort.mp_SigTask      = s->owner;
+	NewList(&s->replyPort.mp_MsgList);
+
+	s->msg.mn_Node.ln_Type = NT_MESSAGE;
+	s->msg.mn_ReplyPort    = &s->replyPort;
+	s->msg.mn_Length       = sizeof(s->msg);
+
+	/* The owner's priority. Nothing here busy-polls while the application has
+	 * work to do: the tick costs one register read, and the only busy wait
+	 * runs with the owner blocked on its reply. */
+	s->task->tc_Node.ln_Type = NT_TASK;
+	s->task->tc_Node.ln_Pri  = s->owner->tc_Node.ln_Pri;
+	s->task->tc_Node.ln_Name = "MiniGL submit";
+	s->task->tc_SPLower      = s->stack;
+	s->task->tc_SPUpper      = (APTR)((ULONG)s->stack + MGLSUBMIT_STACK);
+	s->task->tc_SPReg        = s->task->tc_SPUpper;
+	s->task->tc_UserData     = (APTR)s;
+
+	context->submitter = s;
+
+	if (!AddTask(s->task, (APTR)MGLSubmitterEntry, NULL))
+	{
+		E(("MGLSubmitterStart: AddTask failed\n"));
+		context->submitter = NULL;
+		FreeSignal(s->replySig);
+		FreeSignal(s->readySig);
+		FreeSignal(s->deathSig);
+		FreeVec(s->task);
+		FreeVec(s->stack);
+		FreeVec(s);
+		return GL_FALSE;
+	}
+
+	/* The task signals once cmdPort is published, or once it has given up. */
+	Wait(1L << s->readySig);
+
+	if (!s->cmdPort)
+	{
+		MGLSubmitterStop(context);
+		return GL_FALSE;
+	}
+
+	D(("MGLSubmitterStart: submit task running at pri %ld, timer %s\n",
+	   (LONG)s->task->tc_Node.ln_Pri, s->timerIO ? "armed" : "UNAVAILABLE"));
+	return GL_TRUE;
+}
+
+/* Callers must have collected any outstanding reply first: there is one
+ * message, so a request in flight would consume the stop reply. */
+static void MGLSubmitterStop(GLcontext context)
+{
+	struct MGLSubmitter *s = context->submitter;
+
+	if (!s)
+		return;
+
+	if (s->cmdPort)
+	{
+		s->phase = MGLSUB_STOP;
+		PutMsg(s->cmdPort, &s->msg);
+		WaitPort(&s->replyPort);
+		(void)GetMsg(&s->replyPort);
+		/* Sent when the task will never touch s again. */
+		Wait(1L << s->deathSig);
+	}
+
+	FreeSignal(s->replySig);
+	FreeSignal(s->readySig);
+	FreeSignal(s->deathSig);
+	FreeVec(s->task);
+	FreeVec(s->stack);
+	FreeVec(s);
+	context->submitter = NULL;
+}
+
 void MGLFlushPendingRender(GLcontext context)
 {
 	V3DContext* backend = &context->backend;
@@ -1510,57 +2518,45 @@ void MGLFlushPendingRender(GLcontext context)
 	 * framebuffer and therefore only one lock ever outstanding, independent
 	 * of which CL-buffer slot is active. See its own comment
 	 * (v3d_context.h). */
-	if (backend->render_pending)
+	if (backend->render_pending && context->submitter)
 	{
+		struct MGLSubmitter *s = context->submitter;
 		v3d_wait_result wr;
 
-		wr = v3d_wait_render_timeout(backend->render_lastframe);
-
-		if (wr != v3d_wait_result_success)
+		/* Usually nothing to do: the submitter's tick has already polled the
+		 * render done and released, and its result stands. Otherwise finish it
+		 * here -- a busy wait costs nothing, this task would be waiting for
+		 * the render either way before it may reuse the CL buffers. */
+		if (s->polling)
 		{
-			E(("MGLFlushPendingRender: deferred render wait FAILED, result=%ld (0=success,1=error,2=timeout) -- proceeding anyway, a dropped/glitched frame beats a permanent stall\n",
-			   (LONG)wr));
-			/* Exposed so a host application can detect a genuinely
-			 * unrecoverable stall and exit cleanly -- a real CTERR/timeout
-			 * at THIS specific wait never resolves itself, nothing here
-			 * actually resets the V3D control thread, so every subsequent
-			 * frame fails the same way. Sticky (never cleared back to 0) --
-			 * once true, stays true. */
-			g_mglv3d_last_render_wait_result = (int)wr;
+			MGLSubmitterRelease(s, v3d_wait_render_timeout(s->lastFrame));
+#ifdef MGLV3D_FRAMEPROF
+			/* This call is the one that costs frame time -- the submitter's
+			 * own collect runs on its task, off this path. */
+			g_fp_rwait_calls++;
+			g_fp_rwait_iters += g_mglv3d_render_wait_iterations;
+#endif
 		}
+		wr = s->result;
 
 		backend->render_pending = FALSE;
 
-		/* The render is now confirmed done (or timed out) -- ONLY now is it
-		 * safe to release the bitmap lock gl_FramePresent left held on our
-		 * behalf. Acquisition happens in gl_FramePresent, right before it
-		 * needs the bitmap address -- see that function's own comment. */
-		if (s_window_dma_len)
-		{
-			/* The Post for a window render's Pre (see s_window_dma_addr):
-			 * after the write, still inside the lock. */
-			ULONG len = s_window_dma_len;
-			CachePostDMA(s_window_dma_addr, &len, 0);
-			s_window_dma_len = 0;
-		}
-		if (context->bitmapLock)
-		{
-			UnLockBitMap(context->bitmapLock);
-			context->bitmapLock = NULL;
-		}
+		/* The stamp just waited for is the newest submitted and the count is
+		 * monotonic, so no buffer's render is outstanding any more. */
+		context->BufRenderPending[0] = GL_FALSE;
+		context->BufRenderPending[1] = GL_FALSE;
+		context->BufRenderPending[2] = GL_FALSE;
 
-		/* TEXTURE RENAMING: this is the one instant in the driver at which
-		 * the GPU is provably finished with a submitted command list, so it
-		 * is the only place parked texture memory may be released. A texture
-		 * renamed mid-frame N is named by the CL submitted at the END of
-		 * frame N, and that CL is retired by the wait above -- which runs at
-		 * the top of gl_FrameBegin for frame N+1. See v3d_texture_rename
+		/* TEXTURE RENAMING: this reply is the one instant at which the GPU
+		 * is provably finished with a submitted command list, so it is the
+		 * only place parked texture memory may be released. A texture renamed
+		 * mid-frame N is named by the CL submitted at the END of frame N, and
+		 * that CL is retired by the wait the task just completed -- which
+		 * gl_FrameBegin collects here for frame N+1. See v3d_texture_rename
 		 * (backend/hw/v3d_texture.c) for the mechanism.
 		 *
-		 * AFTER the UnLockBitMap, not beside render_pending = FALSE: the drain
-		 * calls FreeVec, and doing that while still holding the bitmap lock
-		 * would widen the window the whole frame-pipelining design exists to
-		 * keep narrow.
+		 * The task has already released the bitmap by now, and the drain
+		 * calls FreeVec -- which must not happen under that lock.
 		 *
 		 * ONLY ON SUCCESS. A failed wait means the render may still be running
 		 * -- g_mglv3d_last_render_wait_result is sticky precisely because that
@@ -1577,6 +2573,19 @@ void MGLFlushPendingRender(GLcontext context)
 		}
 	}
 }
+
+/* The depth buffer's UIF layout, per MESA. uif_block_h is 4 * utile_h, and
+ * v3d_utile_height is 4 for both cpp 2 and cpp 4, so uif_block_h is 16 and the
+ * record's height field is padded_height / (2 * utile_h) = padded_height / 8.
+ * XOR tiling applies only when the padded height is a whole number of page
+ * caches of UIF block rows (v3d_resource.c's own test); asserting it otherwise
+ * makes the hardware flip a column address bit the layout does not account
+ * for. See MESA v3dv_image.c:243 and v3dvx_cmd_buffer.c:196. */
+#define MGLV3D_UIF_PADDED_H(h)  V3D_ALIGN_UP((ULONG)(h), 16)
+#define MGLV3D_UIF_HEIGHT_UB(h) (MGLV3D_UIF_PADDED_H(h) / 8)
+#define MGLV3D_UIF_FORMAT(h) \
+	(((MGLV3D_UIF_PADDED_H(h) / 16) % 32) == 0 ? V3D_MEMORY_FORMAT_UIF_XOR \
+	                                           : V3D_MEMORY_FORMAT_UIF_NO_XOR)
 
 static v3d_wait_result gl_FramePresent(GLcontext context); /* forward decl -- gl_FrameBegin's force_new_pass branch below calls this directly, defined further down this file */
 
@@ -1723,13 +2732,181 @@ static v3d_wait_result gl_FramePresent(GLcontext context)
 	extern int g_mglv3d_frame_number;
 
 	{
+#ifndef MGLV3D_NO_FRAME_CENSUS
+		/* Guarded where draw.c updates it -- see there. */
 		extern int g_mglv3d_frame_prim_calls, g_mglv3d_frame_prim_verts, g_mglv3d_frame_prim_maxcount;
 		extern UBYTE g_mglv3d_frame_prim_types_seen;
+#ifdef MGLV3D_FRAMEPROF
+		/* Before the zeroing below, which would otherwise leave the report
+		 * reading nothing. */
+		g_fp_draws += (ULONG)g_mglv3d_frame_prim_calls;
+		g_fp_verts += (ULONG)g_mglv3d_frame_prim_verts;
+		if ((ULONG)g_mglv3d_frame_prim_maxcount > g_fp_maxcount)
+			g_fp_maxcount = (ULONG)g_mglv3d_frame_prim_maxcount;
+#endif
 		g_mglv3d_frame_prim_calls = 0;
 		g_mglv3d_frame_prim_verts = 0;
 		g_mglv3d_frame_prim_maxcount = 0;
 		g_mglv3d_frame_prim_types_seen = 0;
+#endif
+		/* NOT guarded: this is the bin generation V3DTexture.last_draw_frame
+		 * keys its reuse hazard on, and it must advance in every build. */
 		g_mglv3d_frame_number++;
+
+#ifdef MGLV3D_FRAMEPROF
+#ifndef MGLV3D_FP_FRAMES
+#define MGLV3D_FP_FRAMES 1000UL
+#endif
+		if (!g_fp_blockStarted)
+			mglv3d_fp_calibrate();
+
+		if ((g_mglv3d_frame_number % MGLV3D_FP_FRAMES) == 0)
+		{
+			ULONG  n    = MGLV3D_FP_FRAMES;
+			double secs = mglv3d_fp_secs_since_block();
+			double rp   = g_fp_us_per_read * (double)g_fp_rwait_iters / (double)n;
+			double bp   = g_fp_us_per_read * (double)g_fp_bwait_iters / (double)n;
+			double fr   = (secs > 0.0) ? secs * 1000000.0 / (double)n : 0.0;
+
+			/* The share is what decides whether GPU work is worth doing in
+			 * THIS application -- the same wait is a sixth of a 9 ms frame and
+			 * a twentieth of a 23 ms one, so the figure must come from the run
+			 * itself and never from another game's frame.
+			 *
+			 * With no clock the shares are not printed at all: a zero frame
+			 * time once produced "CPU not waiting -1721 us = 0 percent",
+			 * which reads as data and is not. SPINS ARE ALWAYS REPORTED --
+			 * they are what the hardware did, and they need no calibration. */
+			if (fr > 0.0)
+			{
+				E(("FPROF >>> frame %ld us (%ld fps): GPU wait %ld us = %ld percent of it <<<\n",
+				   (LONG)fr, (LONG)(1000000.0 / fr), (LONG)(rp + bp),
+				   (LONG)(100.0 * (rp + bp) / fr)));
+				E(("FPROF     CPU not waiting %ld us = %ld percent\n",
+				   (LONG)(fr - rp - bp), (LONG)(100.0 * (fr - rp - bp) / fr)));
+			}
+			else
+			{
+				E(("FPROF >>> NO FRAME CLOCK -- spins only, shares unavailable <<<\n"));
+			}
+			E(("FPROF     render wait  %lu spins a frame, entered on %lu of %lu frames\n",
+			   g_fp_rwait_iters / n, g_fp_rwait_calls, n));
+			E(("FPROF     binning wait %lu spins a frame, entered on %lu of %lu frames\n",
+			   g_fp_bwait_iters / n, g_fp_bwait_calls, n));
+			E(("FPROF     one spin = %ld ns, so %ld us and %ld us\n",
+			   (LONG)(g_fp_us_per_read * 1000.0), (LONG)rp, (LONG)bp));
+			/* What the application hands the driver. Zero here means the
+			 * census was compiled out, NOT that the game issued no draws. */
+			E(("FPROF     work: %lu draws a frame, %lu verts a frame, biggest batch %lu\n",
+			   g_fp_draws / n, g_fp_verts / n, g_fp_maxcount));
+			{
+				/* The five busiest fragment shader slots. Slot numbers, not
+				 * names -- a name table would be 97 strings in the library
+				 * for a diagnostic, and the slots map from v3d_assembler.c. */
+				extern ULONG g_mglv3d_frag_shader_draws[128];
+				ULONG top[5], ts[5], i, j;
+				for (i = 0; i < 5; ++i) { top[i] = 0; ts[i] = 0; }
+				for (i = 0; i < 128; ++i)
+				{
+					if (!g_mglv3d_frag_shader_draws[i])
+						continue;
+					for (j = 0; j < 5; ++j)
+					{
+						if (g_mglv3d_frag_shader_draws[i] > top[j])
+						{
+							ULONG k;
+							for (k = 4; k > j; --k) { top[k] = top[k-1]; ts[k] = ts[k-1]; }
+							top[j] = g_mglv3d_frag_shader_draws[i];
+							ts[j]  = i;
+							break;
+						}
+					}
+				}
+				E(("FPROF     busiest frag shaders: %lu:%lu  %lu:%lu  %lu:%lu  %lu:%lu  %lu:%lu  (slot:draws a frame)\n",
+				   ts[0], top[0] / n, ts[1], top[1] / n, ts[2], top[2] / n,
+				   ts[3], top[3] / n, ts[4], top[4] / n));
+				for (i = 0; i < 128; ++i)
+					g_mglv3d_frag_shader_draws[i] = 0;
+			}
+
+			g_fp_rwait_iters = g_fp_rwait_calls = 0;
+			g_fp_bwait_iters = g_fp_bwait_calls = 0;
+			g_fp_draws = g_fp_verts = g_fp_maxcount = 0;
+		}
+#endif
+
+#ifdef MGLV3D_PERFCOUNTERS
+		/* The fragment-shading figure a run is compared against. 2,702,895 is
+		 * glquake's; override it on the build line for another game or another
+		 * baseline. */
+#ifndef MGLV3D_PCTR_BASELINE
+#define MGLV3D_PCTR_BASELINE 2702895UL
+#endif
+		/* FRAMES PER BLOCK. 100 was too few: a block then covers one stretch
+		 * of the demo, the scene varies enormously within a run (core swung
+		 * 3.4M..9.8M a frame), and two runs' blocks are not comparable. A
+		 * thousand averages over enough scene that the per-block scatter stops
+		 * swamping the effect being measured. */
+#ifndef MGLV3D_PCTR_FRAMES
+#define MGLV3D_PCTR_FRAMES 1000UL
+#endif
+		/* v3d_init has enabled these since the beginning and nothing has ever
+		 * read one -- V3D_PCTR had no read site anywhere in the tree. One
+		 * snapshot a frame here, deltas accumulated, a line every 100 frames
+		 * so the output is about one a second rather than one a frame.
+		 *
+		 * CLE bin and render (slots 12 and 13) are the KNOWN-POSITIVE: both
+		 * must be non-zero with render well above bin. If they read zero the
+		 * event map is wrong, not the shaders -- nothing in this driver had
+		 * ever read a counter, so the mapping itself is unproven until a run
+		 * shows those two alive. */
+		{
+			static ULONG pc_prev[16];
+			static ULONG pc_sum[16];
+			static ULONG pc_n;
+			ULONG pc_i, pc_now;
+
+			for (pc_i = 0; pc_i < 16; pc_i++)
+			{
+				pc_now = LE32(V3D_V4_PCTR(pc_i));
+				pc_sum[pc_i] += pc_now - pc_prev[pc_i];  /* 32-bit wrap subtracts correctly */
+				pc_prev[pc_i] = pc_now;
+			}
+			if (++pc_n >= MGLV3D_PCTR_FRAMES)
+			{
+				/* THE ANSWER FIRST, AND NAMED IN FULL. An earlier version of
+				 * this printed `frag` and `fragstall` side by side on one
+				 * line, which is two different things sharing a prefix and is
+				 * nobody's job to disentangle. The headline is the only line
+				 * that has to be read; the rest is detail below it.
+				 *
+				 * MGLV3D_PCTR_BASELINE is the measured fragment-shading figure
+				 * to compare against, so the percentage is computed here
+				 * rather than by hand. */
+				ULONG fsh = pc_sum[4] / pc_n;
+				ULONG vsh = pc_sum[3] / pc_n;
+				LONG  pct = (LONG)(((LONG)fsh - (LONG)MGLV3D_PCTR_BASELINE) * 100L
+				                   / (LONG)MGLV3D_PCTR_BASELINE);
+
+				E(("PCTR >>> FRAGMENT_SHADING = %lu   baseline %lu   %ld percent <<<\n",
+				   fsh, (ULONG)MGLV3D_PCTR_BASELINE, pct));
+				E(("PCTR     vertex_shading   = %lu   (fragment is %lu x vertex)\n",
+				   vsh, vsh ? (fsh / vsh) : 0));
+				E(("PCTR     stalled: fragment=%lu vertex=%lu tmu=%lu scoreboard=%lu varying=%lu\n",
+				   pc_sum[6] / pc_n, pc_sum[5] / pc_n, pc_sum[7] / pc_n,
+				   pc_sum[8] / pc_n, pc_sum[9] / pc_n));
+				E(("PCTR     cycles: core=%lu valid_instr=%lu idle=%lu vpm_stall=%lu\n",
+				   pc_sum[0] / pc_n, pc_sum[1] / pc_n, pc_sum[2] / pc_n,
+				   (pc_sum[10] + pc_sum[11]) / pc_n));
+				E(("PCTR     cle: bin=%lu render=%lu   icache_miss=%lu of %lu\n",
+				   pc_sum[12] / pc_n, pc_sum[13] / pc_n,
+				   pc_sum[15] / pc_n, pc_sum[14] / pc_n));
+				for (pc_i = 0; pc_i < 16; pc_i++)
+					pc_sum[pc_i] = 0;
+				pc_n = 0;
+			}
+		}
+#endif
 	}
 
 	/* TEXTURE RENAMING: everything parked so far is about to be
@@ -1737,8 +2914,8 @@ static v3d_wait_result gl_FramePresent(GLcontext context)
 	 * for release at the NEXT successful render wait -- never before.
 	 *
 	 * Marked at the TOP, deliberately, rather than beside the submit. If this
-	 * present goes on to drop the frame (frame_corrupted, a LockBitMapTags
-	 * failure, CL overflow) no CL is submitted at all, so those blocks are
+	 * present goes on to drop the frame (frame_corrupted, CL overflow, no
+	 * submit task) no CL is submitted at all, so those blocks are
 	 * named by nothing and are equally safe to release at the next wait.
 	 * Marking only at the submit would strand them until teardown on exactly
 	 * the paths where memory is already under stress. */
@@ -1759,10 +2936,10 @@ static v3d_wait_result gl_FramePresent(GLcontext context)
 	 * below. */
 	if (backend->frame_corrupted)
 	{
-		E(("gl_FramePresent: frame %lu -- a draw call's fragment uniform stream went stale mid-build (state_buf regrow race) -- dropping frame, not submitting\n",
+		E_FEW(("gl_FramePresent: frame %lu -- a draw call's fragment uniform stream went stale mid-build (state_buf regrow race) -- dropping frame, not submitting\n",
 		   (ULONG)g_mglv3d_frame_number));
 		{
-			D(("  DROP DIAG: build_slot=%d state_buf[slot].capacity=%ld state_buf[slot].used=%ld state_mem[slot].size=%ld\n",
+			E_FEW(("  DROP DIAG: build_slot=%d state_buf[slot].capacity=%ld state_buf[slot].used=%ld state_mem[slot].size=%ld\n",
 				(int)backend->build_slot, (LONG)backend->state_buf[backend->build_slot].capacity,
 				(LONG)backend->state_buf[backend->build_slot].used, (LONG)backend->state_mem[backend->build_slot].size));
 		}
@@ -1793,91 +2970,13 @@ static v3d_wait_result gl_FramePresent(GLcontext context)
 		return v3d_wait_result_error_detected;
 	}
 
-	/* The bitmap lock is acquired HERE, right before anything in this
-	 * function needs context->vmembase/bprow (binning never touches the
-	 * bitmap address at all -- see gl_FrameBegin's own comment). The
-	 * release is deferred to a later MGLFlushPendingRender call, once this
-	 * frame's render is confirmed done by the GPU:
-	 * gl_FramePresent submits the render asynchronously and returns without
-	 * waiting (see v3d_submit_render below), so it cannot be the one to
-	 * unlock. At most one lock may be outstanding at a time -- hence the
-	 * stale-lock stopgap below.
-	 *
-	 * An intermediate (split) pass STORES into scratch_color_mem, never the
-	 * real screen (see the color Load/Store calls below), so it usually
-	 * needs no AmigaOS bitmap lock. Except when it LOADS from the screen: a
-	 * frame that did not clear colour and has no scratch composite yet
-	 * starts from the screen's content. That load uses
-	 * context->vmembase/bprow, which are only valid inside a lock. The lock
-	 * taken here is released by the MGLFlushPendingRender that gl_FrameBegin
-	 * runs right after this pass. */
-	if (!backend->doing_intermediate_pass || (!clearColor && !backend->has_scratch_color))
-	{
-		static int s_stale_lock_count = 0;
-		if (context->bitmapLock)
-		{
-			if (s_stale_lock_count < 5)
-			{
-				D(("STALE LOCK STOPGAP: bitmapLock=%lx released early at gl_FramePresent's fresh-acquire point (count=%d)\n",
-					(ULONG)context->bitmapLock, s_stale_lock_count));
-				s_stale_lock_count++;
-			}
-			UnLockBitMap(context->bitmapLock);
-			context->bitmapLock = NULL;
-		}
-		/* Keyed on v3dBitMap, NOT v3dWindow.
-		 *
-		 * v3dBitMap is THE off-screen-render-target invariant: set for windowed
-		 * mode, for an adopted window, and for an adopted BITMAP; NULL only for
-		 * fullscreen. MGLSwitchDisplay uses exactly that test
-		 * (`if (!context->v3dBitMap)` means fullscreen), and the two must
-		 * agree. A context can have a render bitmap and NO window
-		 * (MGLCreateContextFromBitMap); keyed on v3dWindow, such a context
-		 * would fall through to the final else and dereference
-		 * context->v3dScreen, which is also NULL there, so every lock -- and
-		 * so every frame -- would fail. */
-		if (context->v3dBitMap)
-		{
-			context->bitmapLock = LockBitMapTags(context->v3dBitMap,
-				LBMI_BYTESPERROW, (ULONG)&context->bprow,
-				LBMI_BASEADDRESS, (ULONG)&context->vmembase,
-				TAG_DONE);
-		}
-		else if (context->NumBuffers >= 2)
-		{
-			/* Double buffering: render into the current back buffer, never
-			 * into the screen's RastPort bitmap (which may be the one on
-			 * display). */
-			context->bitmapLock = LockBitMapTags(context->Buffers[context->BufNr]->sb_BitMap,
-				LBMI_BYTESPERROW, (ULONG)&context->bprow,
-				LBMI_BASEADDRESS, (ULONG)&context->vmembase,
-				TAG_DONE);
-		}
-		else
-		{
-			context->bitmapLock = LockBitMapTags(context->v3dScreen->RastPort.BitMap,
-				LBMI_BYTESPERROW, (ULONG)&context->bprow,
-				LBMI_BASEADDRESS, (ULONG)&context->vmembase,
-				TAG_DONE);
-		}
-		if (!context->bitmapLock)
-		{
-			/* A dropped frame beats a crash or a hang -- nothing has been
-			 * submitted to the GPU yet (binning is CPU-side only so far), so
-			 * just drop this frame's accumulated work and let the caller try
-			 * again next frame. */
-			D(("gl_FramePresent: LockBitMapTags failed\n"));
-			backend->frame_active = FALSE;
-			/* Same discard as the frame_corrupted drop above -- this return
-			 * also sits before the color LOAD step that would consume it, so
-			 * leaving the flag set would hand an earlier frame's
-			 * intermediate-pass output to a later, unrelated one. See that
-			 * site for the full reasoning. */
-			backend->has_scratch_color = FALSE;
-			g_mglv3d_frames_dropped++;
-			return v3d_wait_result_error_detected;
-		}
-	}
+	/* No lock is taken here and none is held across this function: the submit
+	 * task owns the bitmap lock end to end (see MGLSubmitter above), which is
+	 * what makes every drop path below incapable of stranding it. The two
+	 * commands that embed the render target address
+	 * (LoadTileBufferGeneral/StoreTileBufferGeneral) take it from
+	 * context->vmembase/bprow as last confirmed under a lock, and the task
+	 * re-reads both inside its own lock before the GPU sees them. */
 
 	/* Finalize binning -- draw.c's terminal functions have already
 	 * appended whatever glShaderState/VertexArrayPrims calls this frame
@@ -1927,9 +3026,27 @@ static v3d_wait_result gl_FramePresent(GLcontext context)
 		}
 		else
 		{
+			/* Double buffering STORES into the back buffer, which vmembase names,
+			 * and must LOAD from the one on display -- the back buffer still holds
+			 * the frame before last. Single buffer loads and stores one address. */
+			ULONG loadBase   = context->vmembase;
+			ULONG loadStride = context->bprow;
+
+			if (context->NumBuffers >= 2)
+			{
+				/* The most recent frame, which is the one on display -- except
+				 * when it is held back to be shown next frame, and then the
+				 * displayed buffer is a frame older still. */
+				int src = (context->FlipBehind && context->PendingShow >= 0)
+				        ? context->PendingShow : context->ShownNr;
+
+				loadBase   = context->BufVmembase[src];
+				loadStride = context->BufBprow[src];
+			}
+
 			LoadTileBufferGeneral(backend, v3d_RENDER_TARGET_0, V3D_MEMORY_FORMAT_RASTER, FALSE,
 			                       V3D_DECIMATE_MODE_SAMPLE_0, V3D_OUTPUT_IMAGE_FORMAT_RGBA8,
-			                       FALSE, FALSE, TRUE, context->bprow, 0, context->vmembase);
+			                       FALSE, FALSE, TRUE, loadStride, 0, loadBase);
 		}
 	}
 	if (!clearDepth)
@@ -1947,12 +3064,12 @@ static v3d_wait_result gl_FramePresent(GLcontext context)
 		if (!context->PassContinuesSplit)
 			backend->depth_persist_seen = TRUE;
 
-		LoadTileBufferGeneral(backend, v3d_Z, V3D_MEMORY_FORMAT_UIF_XOR, FALSE,
+		LoadTileBufferGeneral(backend, v3d_Z, MGLV3D_UIF_FORMAT(height), FALSE,
 		                       V3D_DECIMATE_MODE_SAMPLE_0,
 		                       (backend->zbuffer_bits == 16)
 		                           ? V3D_OUTPUT_IMAGE_FORMAT_D16
 		                           : V3D_OUTPUT_IMAGE_FORMAT_D32F,
-		                       FALSE, FALSE, FALSE, (((height + 7) & ~7) / (2 * 4)), 0, (ULONG)backend->zbuffer_mem.hostptr);
+		                       FALSE, FALSE, FALSE, MGLV3D_UIF_HEIGHT_UB(height), 0, (ULONG)backend->zbuffer_mem.hostptr);
 	}
 
 	DoCommand(backend, v3d_OP_END_OF_LOADS);
@@ -2008,12 +3125,12 @@ static v3d_wait_result gl_FramePresent(GLcontext context)
 	if (backend->doing_intermediate_pass || backend->depth_persist_seen ||
 	    (!clearDepth && !context->PassContinuesSplit))
 	{
-		StoreTileBufferGeneral(backend, v3d_Z, V3D_MEMORY_FORMAT_UIF_XOR, FALSE,
+		StoreTileBufferGeneral(backend, v3d_Z, MGLV3D_UIF_FORMAT(height), FALSE,
 		                        V3D_DITHER_MODE_NONE, V3D_DECIMATE_MODE_SAMPLE_0,
 		                        (backend->zbuffer_bits == 16)
 		                            ? V3D_OUTPUT_IMAGE_FORMAT_D16
 		                            : V3D_OUTPUT_IMAGE_FORMAT_D32F,
-		                        FALSE, FALSE, FALSE, (((height + 7) & ~7) / (2 * 4)), 0, (ULONG)backend->zbuffer_mem.hostptr);
+		                        FALSE, FALSE, FALSE, MGLV3D_UIF_HEIGHT_UB(height), 0, (ULONG)backend->zbuffer_mem.hostptr);
 	}
 
 	/* MESA-exact, v3dx_rcl.c:325-336: "GFXH-1461/GFXH-1689:
@@ -2094,7 +3211,7 @@ static v3d_wait_result gl_FramePresent(GLcontext context)
 	TileRenderingModeCFGZSClearValues(backend, 0, backend->clear_depth_value);
 	TileListInitialBlockSize(backend, v3d_TILE_ALLOCATION_BLOCK_SIZE_64B, TRUE);
 
-	/* From an earlier library by the same author -- supertile grid sizing. */
+	/* From the author's earlier rpiv3d.library -- supertile grid sizing. */
 	supertile_w = 1;
 	supertile_h = 1;
 	for (;;)
@@ -2159,19 +3276,12 @@ static v3d_wait_result gl_FramePresent(GLcontext context)
 	if (backend->binning_buf[backend->build_slot].overflowed || backend->state_buf[backend->build_slot].overflowed ||
 	    backend->render_buf[backend->build_slot].overflowed || backend->tile_list_buf[backend->build_slot].overflowed)
 	{
-		E(("gl_FramePresent: a CL buffer overflowed this frame (binning=%ld state=%ld render=%ld tile_list=%ld) -- dropping frame, not submitting\n",
+		E_FEW(("gl_FramePresent: a CL buffer overflowed this frame (binning=%ld state=%ld render=%ld tile_list=%ld) -- dropping frame, not submitting\n",
 		   (LONG)backend->binning_buf[backend->build_slot].overflowed, (LONG)backend->state_buf[backend->build_slot].overflowed,
 		   (LONG)backend->render_buf[backend->build_slot].overflowed, (LONG)backend->tile_list_buf[backend->build_slot].overflowed));
-		/* This early return never reaches v3d_submit_render below, so
-		 * render_pending never gets set TRUE and the deferred release in a
-		 * later gl_FrameBegin's MGLFlushPendingRender never fires either --
-		 * the lock would leak. Every exit that does not hand ownership off
-		 * via render_pending releases what this function acquired. */
-		if (context->bitmapLock)
-		{
-			UnLockBitMap(context->bitmapLock);
-			context->bitmapLock = NULL;
-		}
+		/* Nothing to release: this function holds no lock, and
+		 * context->bitmapLock belongs to MGLLockBack now, so touching it here
+		 * would unlock a bitmap the application still holds. */
 		backend->frame_active = FALSE;
 		g_mglv3d_frames_dropped++;
 		return v3d_wait_result_error_detected;
@@ -2198,22 +3308,22 @@ static v3d_wait_result gl_FramePresent(GLcontext context)
 		                          (v3d_u32)backend->tile_alloc_mem.size,
 		                          (v3d_address)(ULONG)backend->tile_state_mem.hostptr);
 		wr = v3d_wait_binning_timeout(&context->device, &backend->frame, lastFlush);
+#ifdef MGLV3D_FRAMEPROF
+		/* Unavoidable and always on this task -- the render consumes
+		 * binning's tile lists, so every frame pays this one. */
+		g_fp_bwait_calls++;
+		g_fp_bwait_iters += g_mglv3d_binning_wait_iterations;
+#endif
 	}
 
 	D(("gl_FramePresent: v3d_wait_binning_timeout RETURNED, result=%ld (0=success, 1=error_detected, 2=timed_out)\n", (LONG)wr));
 
 	if (wr != v3d_wait_result_success)
 	{
-		D(("gl_FramePresent: frame %lu -- binning wait FAILED, result=%ld (0=success,1=error,2=timeout)\n", (ULONG)g_mglv3d_frame_number, (LONG)wr));
+		E_FEW(("gl_FramePresent: frame %lu -- binning wait FAILED, result=%ld (0=success,1=error,2=timeout)\n", (ULONG)g_mglv3d_frame_number, (LONG)wr));
 		D(("gl_FramePresent: binning wait failed, result=%ld\n", (LONG)wr));
-		/* Same as the CL-buffer-overflow check above -- this path never
-		 * reaches v3d_submit_render either, so nothing else would ever
-		 * release this frame's lock. */
-		if (context->bitmapLock)
-		{
-			UnLockBitMap(context->bitmapLock);
-			context->bitmapLock = NULL;
-		}
+		/* Nothing to release: this function holds no lock, and the task is
+		 * not involved in a frame that never reaches the hand-off. */
 		backend->frame_active = FALSE;
 		g_mglv3d_frames_dropped++;
 		return wr;
@@ -2238,28 +3348,120 @@ static v3d_wait_result gl_FramePresent(GLcontext context)
 		s_mglv3d_frame_dropped_pending_compare = GL_FALSE;
 	}
 
-	/* Frame pipelining: submit the render WITHOUT waiting for it -- the CPU
-	 * moves on to building the next frame immediately. The real completion
-	 * result is discovered later, by the next MGLFlushPendingRender call;
-	 * that deferred wait, not this function, is what detects a render
-	 * timeout. Single flag, not per-CL-slot -- see
-	 * render_pending's own comment (v3d_context.h) for why. */
+	if (!MGLSubmitterStart(context))
+	{
+		E_FEW(("gl_FramePresent: no submit task -- frame dropped\n"));
+		backend->frame_active = FALSE;
+		backend->has_scratch_color = FALSE;
+		g_mglv3d_frames_dropped++;
+		return v3d_wait_result_error_detected;
+	}
+
 	if (MGLV3D_WINDOW_CACHE_PAIR && context->v3dWindow && !backend->doing_intermediate_pass && context->vmembase)
 	{
 		/* Window mode, opt-in (MGLV3D_WINDOW_CACHE_PAIR): the GPU is about to
 		 * write the window's render target, which the ClipBlit then reads on
 		 * the CPU -- CachePreDMA before the write; the matching CachePostDMA
-		 * is in MGLFlushPendingRender (see s_window_dma_addr). */
+		 * is done by the task, inside its lock (see s_window_dma_addr). */
 		ULONG len = context->bprow * (ULONG)height;
 
 		s_window_dma_addr = (APTR)context->vmembase;
 		s_window_dma_len  = len;
 		CachePreDMA(s_window_dma_addr, &len, 0);
 	}
-	backend->render_lastframe = v3d_submit_render(
-	                                 (v3d_address)(ULONG)backend->render_buf[backend->build_slot].start,
-	                                 (v3d_address)((ULONG)backend->render_buf[backend->build_slot].start + backend->render_buf[backend->build_slot].used));
-	backend->render_pending = TRUE;
+
+	/* Frame pipelining: the task locks the render target and starts the
+	 * render, and this returns without waiting for it -- the CPU moves on to
+	 * building the next frame immediately. The completion result is collected
+	 * later, by the next MGLFlushPendingRender. Single flag, not per-CL-slot
+	 * -- see render_pending's own comment (v3d_context.h) for why. */
+	{
+		struct MGLSubmitter *s = context->submitter;
+
+		/* The same bitmap choice the old acquire point made: v3dBitMap is THE
+		 * off-screen-render-target invariant (windowed, adopted window,
+		 * adopted bitmap) and NULL only for fullscreen; double buffering
+		 * renders into the back buffer, never the one on display. */
+		if (context->v3dBitMap)
+			s->bm = context->v3dBitMap;
+		else if (context->NumBuffers >= 2)
+			s->bm = context->Buffers[context->BufNr]->sb_BitMap;
+		else
+			s->bm = context->v3dScreen->RastPort.BitMap;
+
+		s->rndStart = (v3d_address)(ULONG)backend->render_buf[backend->build_slot].start;
+		s->rndEnd   = (v3d_address)((ULONG)backend->render_buf[backend->build_slot].start + backend->render_buf[backend->build_slot].used);
+		s->wantVmembase = context->vmembase;
+		s->wantBprow    = context->bprow;
+
+		/* VSYNC (mglEnableSync, off by default), SINGLE BUFFERING ONLY -- see
+		 * mgl_ResolveSyncWait. In FRONT of the render, not after the present:
+		 * this frame's command lists are already built here, so the wait
+		 * overlaps nothing that needs it and the render then starts just after
+		 * a blank instead of at an arbitrary point in the scan. After the
+		 * present it would instead wait for the next bottom-of-viewport, which
+		 * the beam has just passed, and burn a whole field.
+		 *
+		 * WaitTOF is a library call, so a frame still in flight is collected
+		 * first; that flush is a no-op on the normal path, gl_FrameBegin having
+		 * already done it. */
+		if (context->SyncWait)
+		{
+			MGLFlushPendingRender(context);
+			WaitTOF();
+		}
+
+		/* A flip's SafeMessage says the buffer it displaced is off display and
+		 * can be rendered into. It arrives a FIELD AFTER THE SWAP, so blocking
+		 * for one costs a field that the synchronous call spends inside itself.
+		 *
+		 * So take back whatever has already arrived without blocking, and block
+		 * only while every buffer but the one on display is still in flight --
+		 * never at two buffers, and at three only when the application is
+		 * running faster than the display. Counted, not a boolean: draining
+		 * without counting is what made every frame wait a second field. */
+		if (context->dbufPort)
+		{
+			while (context->flipsOut > 0 && GetMsg(context->dbufPort) != NULL)
+				context->flipsOut--;
+
+			/* flipsOut > 0 first, and not only as an optimisation: NumBuffers is
+			 * 0 in single-buffer mode, where NumBuffers - 1 is negative and the
+			 * comparison alone would block on a port nothing posts to. */
+			while (context->flipsOut > 0
+			       && context->flipsOut >= context->NumBuffers - 1)
+			{
+				WaitPort(context->dbufPort);
+				while (context->flipsOut > 0 && GetMsg(context->dbufPort) != NULL)
+					context->flipsOut--;
+			}
+		}
+
+		/* Lock and submit both on this task -- no message either way. Every
+		 * drop path below leaves the lock claimable by the submitter, which is
+		 * what stops one being stranded. */
+		if (!mgl_AcquireRenderLock(s))
+		{
+			backend->frame_active = FALSE;
+			backend->has_scratch_color = FALSE;
+			return s->result;
+		}
+
+		v3d_invalidate_caches();
+		s->lastFrame = v3d_submit_render(s->rndStart, s->rndEnd);
+		s->polling   = GL_TRUE;
+
+		/* Hand the release to the submitter: it polls BFC/RFC off its tick and
+		 * unlocks the moment the render ends, so this task's own library calls
+		 * before its next GL call never meet a lock it does not own. */
+		if (s->pollSig != -1)
+			Signal(s->task, 1L << s->pollSig);
+
+		backend->render_pending = TRUE;
+		context->BufRenderPending[context->BufNr] = GL_TRUE;
+		context->BufRenderFrame[context->BufNr]   = s->lastFrame;
+	}
+	wr = v3d_wait_result_success;
 	/* Blocks retired so far belong to this job -- see v3d_frame.h. */
 	v3d_frame_render_submitted(&backend->frame);
 
@@ -2274,9 +3476,8 @@ static v3d_wait_result gl_FramePresent(GLcontext context)
 	backend->build_slot = 1 - backend->build_slot;
 	{ extern v3d_u32 g_v3d_cl_generation; g_v3d_cl_generation++; }
 
-	/* Lock deliberately stays held -- acquired earlier in THIS function,
-	 * released only by a later MGLFlushPendingRender call, once this
-	 * frame's render is confirmed done by the GPU. */
+	/* No lock is outstanding on this task: the submit task holds one only
+	 * around the render it is running now. */
 	backend->frame_active = FALSE;
 	return wr;
 }
@@ -2613,14 +3814,39 @@ GLboolean MGLLockBack(GLcontext context, MGLLockInfo *info)
 		return GL_FALSE;
 	}
 
-	/* THE ADDRESS IS ONLY VALID INSIDE AN AMIGAOS BITMAP LOCK, which
-	 * gl_FramePresent takes and MGLFlushPendingRender releases -- never while
-	 * application code is running, so this normally refuses. bitmapLock is the
-	 * only honest test: every UnLockBitMap site NULLs it, while vmembase is
-	 * deliberately left alone and goes stale. Handing that stale pointer out
-	 * reported success and invited a write into an unlocked bitmap. */
+	/* THE ADDRESS IS ONLY VALID INSIDE AN AMIGAOS BITMAP LOCK, so this takes
+	 * one of its own and keeps it until MGLUnlockDisplay. The submit task's
+	 * lock is its own and lasts one render, so an address handed out of that
+	 * one would die when the render finished.
+	 *
+	 * Any frame in flight is collected first: the GPU must not be writing the
+	 * bitmap the caller is about to touch. From here the caller owns the lock,
+	 * and CyberGraphX asks for it to be held briefly with no library call made
+	 * meanwhile. */
+	MGLFlushPendingRender(context);
+
+	if (context->bitmapLock)
+	{
+		/* Locked already and never unlocked -- refuse rather than drop a
+		 * second handle on top of the first. */
+		lock_refuse(context, info);
+		return GL_FALSE;
+	}
+
+	context->bitmapLock = LockBitMapTags(
+		context->v3dBitMap ? context->v3dBitMap
+		                   : context->v3dScreen->RastPort.BitMap,
+		LBMI_BYTESPERROW, (ULONG)&context->bprow,
+		LBMI_BASEADDRESS, (ULONG)&context->vmembase,
+		TAG_DONE);
+
 	if (!context->bitmapLock || !context->vmembase)
 	{
+		if (context->bitmapLock)
+		{
+			UnLockBitMap(context->bitmapLock);
+			context->bitmapLock = NULL;
+		}
 		lock_refuse(context, info);
 		return GL_FALSE;
 	}
@@ -2651,6 +3877,14 @@ GLboolean MGLLockDisplay(GLcontext context)
 
 void MGLUnlockDisplay(GLcontext context)
 {
+	/* Releases whatever MGLLockBack took, if anything. MGLSwitchDisplay calls
+	 * this before it presents, so a caller that locked and forgot still cannot
+	 * hold the bitmap across a frame. */
+	if (context->bitmapLock)
+	{
+		UnLockBitMap(context->bitmapLock);
+		context->bitmapLock = NULL;
+	}
 	context->v3dLocked = GL_FALSE;
 }
 
@@ -2743,8 +3977,7 @@ GLboolean MGLReadbackBegin(GLcontext context, UBYTE **base, ULONG *stride, APTR 
 	/* Fallback: the render target, read directly. Waits for a render still
 	 * running and releases the lock it holds first. Same bitmap choice as
 	 * gl_FramePresent, except that double buffering reads the buffer on
-	 * display (NumBuffers only reaches 2 when the library is built with
-	 * MGLV3D_DOUBLE_BUFFER_ENABLED=1). */
+	 * display. */
 	MGLFlushPendingRender(context);
 
 	/* v3dBitMap, not v3dWindow -- the same test as gl_FramePresent's own
@@ -2753,7 +3986,7 @@ GLboolean MGLReadbackBegin(GLcontext context, UBYTE **base, ULONG *stride, APTR 
 	if (context->v3dBitMap)
 		bm = context->v3dBitMap;
 	else if (context->NumBuffers >= 2)
-		bm = context->Buffers[1 - context->BufNr]->sb_BitMap;
+		bm = context->Buffers[context->ShownNr]->sb_BitMap;
 	else
 		bm = context->v3dScreen->RastPort.BitMap;
 
@@ -2786,13 +4019,23 @@ void MGLReadbackEnd(GLcontext context, APTR lock)
 	}
 }
 
-/* Accepted, no effect: the buffer count chosen with mglChooseNumberOfBuffers
- * decides vsync (see this file's header comment). DoSync is still stored so
- * the dispatch slot and existing callers keep working. */
+/* Enabled, a single-buffered fullscreen frame waits for the display's next top
+ * of frame before it submits the render that writes the visible bitmap;
+ * disabled, nothing waits. Off by default, the context block being allocated
+ * MEMF_CLEAR.
+ *
+ * IT DOES NOTHING WITH TWO BUFFERS OR MORE, where the flip already waits for a
+ * blank -- honouring both would sync twice per frame. Nor in a window, which is
+ * presented with a blit. See mgl_ResolveSyncWait. */
 void MGLEnableSync(GLcontext context, GLboolean enable)
 {
 	context->DoSync = enable;
+	mgl_ResolveSyncWait(context);
 }
+
+static __attribute__((noinline)) void mgl_ImmediateFlip(GLcontext context, int show, int next);
+static __attribute__((noinline)) void mgl_FlipBehind(GLcontext context, GLboolean submitted);
+static void mgl_HvsRegained(GLcontext context);
 
 void MGLSwitchDisplay(GLcontext context)
 {
@@ -2829,19 +4072,67 @@ void MGLSwitchDisplay(GLcontext context)
 			 * real submit -- every earlier render was already waited for,
 			 * by gl_FrameBegin or by the previous swap.
 			 *
-			 * One ChangeScreenBuffer call, no retry loop: it completes the
-			 * swap inside the call, waiting about one refresh. If it ever
-			 * returns FALSE, BufNr stays put -- that buffer was never shown,
-			 * so the next frame can safely render into it again. */
-			GLboolean submitted = context->backend.render_pending;
+			 * One ChangeScreenBuffer call, no retry loop. The call is
+			 * ASYNCHRONOUS: with a reply port it returns once the swap is
+			 * asked for and posts the SafeMessage when the displaced buffer is
+			 * off display, which the next frame collects before it submits.
+			 * With a NULL port there is no message and the swap is whatever
+			 * Intuition makes it.
+			 *
+			 * FALSE means INTUITION REFUSED -- it will not swap buffers while
+			 * menus or gadgets are active -- not that an earlier flip is still
+			 * running. So retrying in a loop would spin for as long as a menu
+			 * is open. BufNr stays put instead: that buffer was never shown,
+			 * so the next frame can render into it again. */
+			GLboolean submitted = context->BufRenderPending[context->BufNr];
+
+			/* Lost the plane, or never found one at open: both leave
+			 * ImmediateFlip off while this config still wants it, so one probe
+			 * covers both. Throttled -- 24 bridge reads is cheap at 60 fps and
+			 * not at 1000. */
+			if (!context->ImmediateFlip && !context->DoSync
+			    && (++context->hvsProbe & 15) == 0)
+				mgl_HvsRegained(context);
+
+			if (context->FlipBehind)
+			{
+				mgl_FlipBehind(context, submitted);
+				return;
+			}
 
 			MGLFlushPendingRender(context);
 
-			if (submitted)
+			if (submitted && context->ImmediateFlip)
+				mgl_ImmediateFlip(context, context->BufNr,
+				                  (context->BufNr + 1 < context->NumBuffers)
+				                  ? context->BufNr + 1 : 0);
+
+			if (submitted && !context->ImmediateFlip)
 			{
-				context->Buffers[context->BufNr]->sb_DBufInfo->dbi_SafeMessage.mn_ReplyPort = NULL;
+				context->Buffers[context->BufNr]->sb_DBufInfo->dbi_SafeMessage.mn_ReplyPort =
+					context->dbufPort;
 				if (ChangeScreenBuffer(context->v3dScreen, context->Buffers[context->BufNr]))
-					context->BufNr = 1 - context->BufNr;
+				{
+					if (context->dbufPort)
+						context->flipsOut++;
+
+					/* The buffer just asked for is the one that will be on display;
+					 * the next frame renders into the one after it. A compare, not a
+					 * modulo: 68k has no cheap divide. */
+					context->ShownNr = context->BufNr;
+					context->BufNr++;
+					if (context->BufNr >= context->NumBuffers)
+						context->BufNr = 0;
+
+					/* The next frame's CL bakes this address in, so it has to name
+					 * the buffer that is now the BACK one -- otherwise it names the
+					 * one on display and mgl_AcquireRenderLock refuses the frame.
+					 * Straight from the cache vid_OpenDisplay filled, rather than a
+					 * lock per flip: the addresses do not change once each buffer
+					 * has been displayed. */
+					context->vmembase = context->BufVmembase[context->BufNr];
+					context->bprow    = context->BufBprow[context->BufNr];
+				}
 			}
 		}
 
@@ -2961,6 +4252,7 @@ GLboolean MGLInitContext(GLcontext context)
 
 	context->VertexBufferSize   = (GLuint)g_req.vertexBufferSize;
 	context->VertexBufferPointer = 0;
+	context->VBRealW            = GL_FALSE;
 
 	if(!AllocMtex(g_req.mtBufferSize))
 	{
@@ -2988,7 +4280,8 @@ GLboolean MGLInitContext(GLcontext context)
 	 * an arbitrary horizontal offset instead of beneath its light source.
 	 *
 	 * Bounded: only an application that uses texgen WITHOUT ever calling
-	 * glNormal3f can observe this. In practice the client applications use no texgen at all, and a client application sets a normal wherever it does.
+	 * glNormal3f can observe this. In practice glquake, quake2, ioq3 and
+	 * dethrace use no texgen at all, and h2 sets a normal wherever it does.
 	 */
 	context->NormalBuffer[0].x = 0.f;
 	context->NormalBuffer[0].y = 0.f;
@@ -3253,7 +4546,7 @@ GLboolean MGLInitContext(GLcontext context)
 	context->CurrentLineWidth     = 1.f;   /* GL's default width */
 	/* GL 1.1 2.10.4's own default, and a deviation would protect nobody: every
 	 * texgen caller in all six trees names its mode explicitly next to the
-	 * enable (the model-draw sites and scenes in the client applications, and
+	 * enable (the model-draw sites and scenes in Heretic II and glxsglut, and
 	 * the gears demos), so nothing observes this value. The default planes
 	 * below are what makes it usable. */
 	context->TexGenModeS = context->TexGenModeT = GL_EYE_LINEAR;
@@ -3533,7 +4826,7 @@ void *MGLCreateContextFromBitMap(struct BitMap *bitmap)
 	context->device.sysbase = tempDevice.sysbase;
 	context->device.dosbase = (struct DOSBase*)DOSBase;
 
-	D(("MGLCreateContextFromBitMap: enter, %ldx%ld depth %ld\n", (LONG)w, (LONG)h, (LONG)d));
+	D(("MGLCreateContextFromBitMap: enter, %ldx%ld\n", (LONG)w, (LONG)h));
 
 	if (v3d_init(&context->device) != 0)
 	{
@@ -3849,4 +5142,175 @@ void *MGLCreateContextFromID(GLint id, GLint *width, GLint *height)
 void MGLMinTriArea(GLcontext context, GLfloat area)
 {
 	context->MinTriArea = area;
+}
+
+/* The flip that writes the HVS plane pointer itself, out of line and
+ * explicitly noinline: MGLSwitchDisplay runs every frame and only a
+ * multi-buffered unsynced context comes here, so none of this belongs in that
+ * function's instruction stream. Clears ImmediateFlip if the plane turns out
+ * not to be ours, which is what sends the caller to ChangeScreenBuffer. */
+static __attribute__((noinline)) void mgl_ImmediateFlip(GLcontext context, int show, int next)
+{
+				/* OUR OWN FLIP: the plane's address word in every list copy,
+				 * and nothing else. The HVS picks it up as it scans, so the
+				 * change lands wherever the beam happens to be -- one tear
+				 * line, with a complete frame either side of it. No OS call,
+				 * no message, no blank to wait for.
+				 *
+				 * READ BEFORE WRITING, EVERY FRAME. The display-list memory is
+				 * one pool shared by every screen, and the card reallocates a
+				 * plane on any real panning -- a mode change, a screen opening
+				 * or closing -- so these offsets can come to belong to someone
+				 * else's plane. The word still holding the buffer this flip
+				 * displaced is the proof that it is still ours. When it does
+				 * not, nothing is written and the flip falls back to
+				 * ChangeScreenBuffer for the rest of the context's life. */
+				ULONG expect = 0xc0000000UL | context->BufVmembase[context->ShownNr];
+				ULONG v = 0xc0000000UL | context->BufVmembase[show];
+				int   i, ours = 1;
+
+				for (i = 0; i < context->hvsLists; i++)
+					if (mgl_hvs_rd(MGL_HVS_DISPLIST
+					               + (context->hvsList[i] + context->hvsAddrWord) * 4)
+					    != expect)
+						ours = 0;
+
+				/* Not the buffer we displaced -- but is it still OUR plane? Any
+				 * of our buffers in every copy says yes, and that only our idea
+				 * of what is displayed went stale, which is what the card writing
+				 * its own address back looks like. Adopt it and carry on. */
+				if (!ours)
+				{
+					int b;
+
+					for (b = 0; b < context->NumBuffers; b++)
+					{
+						ULONG want = 0xc0000000UL | context->BufVmembase[b];
+						int   all = 1;
+
+						for (i = 0; i < context->hvsLists; i++)
+							if (mgl_hvs_rd(MGL_HVS_DISPLIST
+							               + (context->hvsList[i] + context->hvsAddrWord) * 4)
+							    != want)
+								all = 0;
+						if (all)
+						{
+							context->ShownNr = b;
+							show = (b + 1 < context->NumBuffers) ? b + 1 : 0;
+							next = (show + 1 < context->NumBuffers) ? show + 1 : 0;
+							v = 0xc0000000UL | context->BufVmembase[show];
+							/* Our idea of the rotation went stale with it. */
+							context->PendingShow = -1;
+							ours = 1;
+							context->hvsResyncs++;
+							break;
+						}
+					}
+				}
+
+				if (!ours)
+				{
+					/* The layout stays: another screen owns the plane for now, and
+					 * mgl_HvsRegained watches for it coming back. */
+					context->hvsLost = GL_TRUE;
+					context->PendingShow = -1;
+					mgl_ResolveSyncWait(context);
+					D(("MGLSwitchDisplay: the HVS plane is not ours (%ld resync(s) before this) -- ChangeScreenBuffer until it is again\n",
+					   (LONG)context->hvsResyncs));
+				}
+				else
+				{
+					for (i = 0; i < context->hvsLists; i++)
+						mgl_hvs_wr(MGL_HVS_DISPLIST
+						           + (context->hvsList[i] + context->hvsAddrWord) * 4,
+						           v);
+
+					context->ShownNr = show;
+					context->BufNr   = next;
+
+					context->vmembase = context->BufVmembase[context->BufNr];
+					context->bprow    = context->BufBprow[context->BufNr];
+				}
+}
+
+/* One on display, one held back, one free -- and the three indices sum to 3,
+ * so naming two names the third. gl_FrameBegin already waited for the held-back
+ * buffer at the top of this frame, which is why nothing waits here: the render
+ * just submitted runs on into the free buffer while the display changes. */
+/* Is the plane ours again? The word index is remembered from the discovery at
+ * open, so this is one read of the live list offset and one per buffer -- cheap
+ * enough for every frame on the slow path, where mgl_FindPlaneWord's WaitTOF
+ * sampling would cost a field each time. A second list copy coming back later
+ * trips the flip's own read-before-write, which lands here again. */
+static void mgl_HvsRegained(GLcontext context)
+{
+	ULONG off = mgl_hvs_rd(MGL_HVS_DISPLIST1);
+	int   w, b;
+
+	/* The WORD is searched for, not remembered: a resolution change moves it,
+	 * because the card names the plane with its scaled address word when the
+	 * screen is smaller than the display and the native one when it is not. */
+	for (w = 0; w < MGL_HVS_WORDS; w++)
+	{
+		ULONG v = mgl_hvs_rd(MGL_HVS_DISPLIST + (off + w) * 4);
+
+		for (b = 0; b < context->NumBuffers; b++)
+		{
+			if (v != (0xc0000000UL | context->BufVmembase[b]))
+				continue;
+
+			context->hvsList[0]  = off;
+			context->hvsLists    = 1;
+			context->hvsAddrWord = w;
+			context->ShownNr     = b;
+			context->hvsLost     = GL_FALSE;
+			mgl_ResolveSyncWait(context);
+			E(("MGLSwitchDisplay: the HVS plane is ours again (list +%ld, word +%ld, buffer %ld) -- own plane write resumes\n",
+			   (LONG)off, (LONG)w, (LONG)b));
+			return;
+		}
+	}
+}
+
+/* The buffer that is neither on display nor held back. A search rather than
+ * 3 - shown - held: an inconsistent pair can then only name a wrong buffer,
+ * never an index off the end -- where Buffers[] would yield a garbage pointer
+ * to LockBitMapTags and BufVmembase[] a garbage render target. */
+static int mgl_FreeBuffer(GLcontext context, int shown, int held)
+{
+	int b;
+
+	for (b = 0; b < context->NumBuffers; b++)
+		if (b != shown && b != held)
+			return b;
+	return 0;
+}
+
+static __attribute__((noinline)) void mgl_FlipBehind(GLcontext context,
+                                                     GLboolean submitted)
+{
+	int show = context->PendingShow;
+
+	context->PendingShow = submitted ? context->BufNr : -1;
+
+	if (show < 0)
+	{
+		/* Nothing held back yet, but still move off the buffer just rendered
+		 * into, or the next frame overwrites a frame that was never shown. */
+		context->BufNr = mgl_FreeBuffer(context, context->ShownNr,
+		                                context->PendingShow);
+
+		context->vmembase = context->BufVmembase[context->BufNr];
+		context->bprow    = context->BufBprow[context->BufNr];
+		return;
+	}
+
+	/* Clear in every normal frame. A caller that reached here without a
+	 * gl_FrameBegin has not waited, and showing a buffer mid-render is the one
+	 * thing this must never do -- so wait, and lose the overlap for that frame. */
+	if (context->BufRenderPending[show])
+		MGLFlushPendingRender(context);
+
+	mgl_ImmediateFlip(context, show,
+	                  mgl_FreeBuffer(context, show, context->PendingShow));
 }

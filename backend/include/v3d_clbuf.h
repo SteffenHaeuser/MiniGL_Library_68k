@@ -26,7 +26,7 @@
  * restore buf->capacity from mem->size, not just reset buf->used to 0.
  *
  * AlignBuffer (v3d_commands.c, originally ported verbatim from
- * the earlier library)
+ * rpiv3d.library)
  * must only advance buffer->used, like v3d_buffer_align, and never touch
  * capacity: a shrinking capacity makes v3d_cl_claim_grow's capacity check
  * fail and reallocate a buffer that did not need to grow.

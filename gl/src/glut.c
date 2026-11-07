@@ -32,11 +32,10 @@
  *    mglglut_Cleanup with atexit, and the same function is called on the normal
  *    path, guarded so it runs exactly once either way.
  *
- *  - GLUT_DOUBLE is recorded, read, and then deliberately DOWNGRADED rather
- *    than refused. Double buffering is compiled out in this driver
- *    (MGLV3D_DOUBLE_BUFFER_ENABLED), so claiming to honour the flag by asking
- *    for two buffers would look like support that is not there, and
- *    GLUTSwapBuffers is a single-buffer frame submit. GLUT would fatal on an
+ *  - GLUT_DOUBLE is honoured in GAME MODE and downgraded for a window, because
+ *    the driver single-buffers every windowed drawable. GLUTSwapBuffers is
+ *    mglSwitchDisplay either way, which flips when there is something to flip.
+ *    GLUT would fatal on an
  *    unservable mode; this is the one bit where refusing is worse than
  *    substituting, because every GLUT program asks for it. The window creation
  *    path says so once per run and glutGet(GLUT_WINDOW_DOUBLEBUFFER) answers 0.
@@ -327,10 +326,10 @@ static int mglglut_ElapsedMs(void)
  * discoverable afterwards through glutGet. MULTISAMPLE is GLUT'S OWN fallback:
  * __glutDetermineVisual clears the bit and retries, leaving the application to
  * query GLUT_WINDOW_NUM_SAMPLES (glut_win.c:406-415), which answers 0 here.
- * DOUBLE is this driver's one deliberate divergence -- GLUT would fatal, but
- * double buffering is compiled out of the whole driver and essentially every
- * GLUT program asks for it, so refusing would leave the shim unusable.
- * GLUT_WINDOW_DOUBLEBUFFER answers 0 to say what the drawable really is.
+ * DOUBLE is served in game mode and downgraded for a window, which is the one
+ * deliberate divergence left -- GLUT would fatal on a window instead, and
+ * essentially every GLUT program asks for it, so refusing would leave the shim
+ * unusable. GLUT_WINDOW_DOUBLEBUFFER answers what the drawable really is.
  *
  * SERVED -- RGB, RGBA and SINGLE are all 0x0000; ALPHA because the surface is
  * PIXFMT_BGRA32; DEPTH because a z-buffer is always allocated. The ABSENCE of a
@@ -341,15 +340,14 @@ static int mglglut_ElapsedMs(void)
  */
 #define MGLGLUT_MODE_REFUSED_BITS (GLUT_INDEX | GLUT_ACCUM | GLUT_STENCIL | \
                                    GLUT_STEREO | GLUT_LUMINANCE)
-#define MGLGLUT_MODE_DROPPED_BITS (GLUT_DOUBLE | GLUT_MULTISAMPLE)
+#define MGLGLUT_MODE_DROPPED_BITS (GLUT_MULTISAMPLE)
 
 /* What glutGet(GLUT_DISPLAY_MODE_POSSIBLE) tests: everything GLUT has no
- * fallback for, which is the refused set plus GLUT_DOUBLE. MULTISAMPLE is
- * excluded DELIBERATELY -- GLUT answers 1 for it, because that query runs the
- * same __glutDetermineVisual that drops the bit. Deriving this mask from the
- * refused one is what keeps the query and the refusal from drifting apart. */
-#define MGLGLUT_UNSERVABLE_MODE_BITS (MGLGLUT_MODE_REFUSED_BITS | \
-                                      GLUT_DOUBLE)
+ * fallback for, which is exactly the refused set. MULTISAMPLE is excluded
+ * DELIBERATELY -- GLUT answers 1 for it, because that query runs the same
+ * __glutDetermineVisual that drops the bit. Deriving this mask from the refused
+ * one is what keeps the query and the refusal from drifting apart. */
+#define MGLGLUT_UNSERVABLE_MODE_BITS (MGLGLUT_MODE_REFUSED_BITS)
 
 static const struct { unsigned int bit; const char *name; } g_modeBitNames[] = {
 	{ GLUT_INDEX,       "GLUT_INDEX"       },
@@ -402,7 +400,7 @@ static void mglglut_NameModeBits(unsigned int bits, char *buf, int size)
  * refused call must not leave the window-mode flag flipped, which is the same
  * ordering requirement the one-window check has.
  */
-static int mglglut_ApplyDisplayMode(const char *who)
+static int mglglut_ApplyDisplayMode(const char *who, int fullscreen)
 {
 	char names[128];
 	unsigned int refused = g_displayMode & MGLGLUT_MODE_REFUSED_BITS;
@@ -415,6 +413,19 @@ static int mglglut_ApplyDisplayMode(const char *who)
 		       "serve -- no window created, and glutGet(GLUT_DISPLAY_MODE_"
 		       "POSSIBLE) already answers 0 for this mode\n", who, names));
 		return 0;
+	}
+
+	/* GLUT_DOUBLE is servable in fullscreen only -- the driver single-buffers
+	 * every windowed drawable. Set the count either way, so a window opened
+	 * after game mode does not inherit two buffers. */
+	mglChooseNumberOfBuffers((fullscreen && (g_displayMode & GLUT_DOUBLE)) ? 2 : 1);
+
+	if ((g_displayMode & GLUT_DOUBLE) && !fullscreen && !g_saidModeDropped)
+	{
+		g_saidModeDropped = 1;
+		D(("%s: GLUT_DOUBLE is served in game mode only -- a window is "
+		       "single-buffered, so the request is dropped and glutGet reports 0 "
+		       "for it (said once per run)\n", who));
 	}
 
 	if (dropped && !g_saidModeDropped)
@@ -560,21 +571,21 @@ int GLUTGet(GLenum state)
 		 * servable modes is fixed. Window creation refuses on a mask
 		 * DERIVED from this one, so the query and the refusal cannot disagree.
 		 *
-		 * The one place they read differently is GLUT_DOUBLE: this answers 0,
-		 * which is both true and GLUT's answer, yet glutCreateWindow still
-		 * succeeds and downgrades. That is the documented divergence, not an
-		 * inconsistency -- the mode asked for is genuinely unavailable, and the
-		 * caller is told what it got instead. */
+		 * GLUT_DOUBLE answers 1, because game mode serves it. A window still
+		 * downgrades it, which is the one divergence left: GLUT would fatal
+		 * there, and the caller is told what it got instead. */
 		case GLUT_DISPLAY_MODE_POSSIBLE:
 			return (g_displayMode & MGLGLUT_UNSERVABLE_MODE_BITS) ? 0 : 1;
 
-		/* Double buffering is compiled out of the shipped library, so a
-		 * request for it is accepted and downgraded. This reports what the
-		 * drawable IS, which is what GLUT's glXGetConfig(GLX_DOUBLEBUFFER)
-		 * reports -- deliberately not what was asked for. glDrawBuffer and
-		 * glReadBuffer answer the other way round, honouring the REQUEST,
-		 * because a name that was asked for has to keep meaning something. */
-		case GLUT_WINDOW_DOUBLEBUFFER:  return 0;
+		/* What the drawable IS, which is what GLUT's
+		 * glXGetConfig(GLX_DOUBLEBUFFER) reports -- deliberately not what was
+		 * asked for, so a window that downgraded GLUT_DOUBLE answers 0 while
+		 * game mode answers 1. glDrawBuffer and glReadBuffer answer the other
+		 * way round, honouring the REQUEST, because a name that was asked for
+		 * has to keep meaning something. */
+		case GLUT_WINDOW_DOUBLEBUFFER:
+			return (mini_CurrentContext &&
+			        mini_CurrentContext->NumBuffers >= 2) ? 1 : 0;
 
 		case GLUT_ELAPSED_TIME:
 			return mglglut_ElapsedMs();
@@ -818,7 +829,7 @@ int GLUTCreateWindow(const char *title)
 
 	/* The display mode is read HERE, which is where GLUT reads it, and a mode
 	 * this driver cannot serve is refused rather than silently substituted. */
-	if (!mglglut_ApplyDisplayMode("GLUTCreateWindow"))
+	if (!mglglut_ApplyDisplayMode("GLUTCreateWindow", 0))
 		return 0;
 
 	/*
@@ -879,7 +890,7 @@ void GLUTSwapBuffers(void)
  * every iteration.
  *
  * Honouring that exactly matters, because an application may legitimately
- * register the SAME function as both. A client application does: it registers
+ * register the SAME function as both. glxsglut does: it registers
  * scenemanagement as idle and as display, posts one redisplay before entering
  * the loop, and never posts another. Calling both unconditionally would run that
  * function twice per iteration, advancing its timeline at double speed and
@@ -900,7 +911,7 @@ static void mglglut_IdleTrampoline(void)
 	 * Setting the redisplay flag here is GLUT's own consequence of that first
 	 * forced reshape, not an extra: it is what makes the display callback run once
 	 * without the application posting anything. An application that DOES post
-	 * before entering the loop, as a client application does, collapses into the same boolean
+	 * before entering the loop, as glxsglut does, collapses into the same boolean
 	 * and still gets exactly one display -- the trampoline consumes the flag.
 	 */
 	if (g_initWorkPending)
@@ -1152,7 +1163,7 @@ int GLUTEnterGameMode(void)
 	/* Game mode reads the display mode as well: GLUT's glutEnterGameMode goes
 	 * through the same __glutDetermineWindowVisual, so a stencil request is no
 	 * more servable on a fullscreen screen than on a window. */
-	if (!mglglut_ApplyDisplayMode("GLUTEnterGameMode"))
+	if (!mglglut_ApplyDisplayMode("GLUTEnterGameMode", 1))
 		return 0;
 
 	if (g_gmWidth > 0 && g_gmHeight > 0)

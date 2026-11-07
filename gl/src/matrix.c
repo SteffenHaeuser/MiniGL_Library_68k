@@ -1896,7 +1896,7 @@ void GLPushMatrix(GLcontext context)
     * whatever follows it inside the GLcontext struct -- which includes
     * CurrentDraw, a FUNCTION POINTER. Once float data lands there the pointer is
     * non-NULL, so GLEnd's `if (context->CurrentDraw)` guard passes and the
-    * driver calls a bit pattern as an address. A client application's scene02 does exactly
+    * driver calls a bit pattern as an address. glxsglut's scene02 does exactly
     * that: it leaks 2 modelview pushes per frame against a 40-deep
     * stack, so it reaches the end of the stack on frame 21.
     *

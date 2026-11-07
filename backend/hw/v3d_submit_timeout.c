@@ -35,6 +35,13 @@ v3d_u8 v3d_submit_binning(V3DDevice* device, V3DFrame* frame,
 }
 
 /* lastFlush is the snapshot returned by v3d_submit_binning. */
+/* Poll iterations the last binning wait needed -- the same proxy for elapsed
+ * wait time as g_mglv3d_render_wait_iterations below, each iteration being a
+ * real bridge register read. */
+#ifndef MGLV3D_NO_FRAME_CENSUS
+v3d_u32 g_mglv3d_binning_wait_iterations = 0;
+#endif
+
 v3d_wait_result v3d_wait_binning_timeout(V3DDevice* device, V3DFrame* frame, v3d_u8 lastFlush)
 {
     v3d_u8 currentFlushCount;
@@ -80,7 +87,7 @@ v3d_wait_result v3d_wait_binning_timeout(V3DDevice* device, V3DFrame* frame, v3d
             spill = v3d_frame_add_spill_block(device, frame);
             if (!spill)
             {
-                D(("v3d_wait_binning_timeout: spill block alloc failed\n"));
+                E_FEW(("v3d_wait_binning_timeout: spill block alloc failed\n"));
                 return v3d_wait_result_error_detected;
             }
 
@@ -97,17 +104,20 @@ v3d_wait_result v3d_wait_binning_timeout(V3DDevice* device, V3DFrame* frame, v3d
         status = V3D_CT0CS;
         if (status & V3D_CTNCS_CTERR)
         {
-            D(("v3d_wait_binning_timeout: CTERR detected\n"));
+            E_FEW(("v3d_wait_binning_timeout: CTERR detected\n"));
             return v3d_wait_result_error_detected;
         }
 
         if (++iterations > V3D_TIMEOUT_ITERATIONS_BINNING)
         {
-            D(("v3d_wait_binning_timeout: TIMED OUT after %lu iterations, currentFlushCount stuck at %ld (lastFlush was %ld)\n",
+            E_FEW(("v3d_wait_binning_timeout: TIMED OUT after %lu iterations, currentFlushCount stuck at %ld (lastFlush was %ld)\n",
                (ULONG)iterations, (LONG)currentFlushCount, (LONG)lastFlush));
             return v3d_wait_result_timed_out;
         }
     }
+#ifndef MGLV3D_NO_FRAME_CENSUS
+    g_mglv3d_binning_wait_iterations = iterations;
+#endif
     /* MESA-exact: the kernel acknowledges INT_STS in its IRQ handler after
      * every job (write-1-to-clear, raw word back). This driver polls BFC/RFC
      * instead, so it acknowledges here; without this, FLDONE/FRDONE would stay
@@ -132,7 +142,27 @@ v3d_u8 v3d_submit_render(v3d_address renderCommandListStart, v3d_address renderC
  * PiStorm-bridge register read (v3d_get_render_frame_count), not a
  * native-speed spin, so iteration count is a real (if approximate) proxy
  * for elapsed wait time without needing a separate timer call. */
+#ifndef MGLV3D_NO_FRAME_CENSUS
 v3d_u32 g_mglv3d_render_wait_iterations = 0;
+#endif
+
+int v3d_poll_render(v3d_u8 lastFrame)
+{
+    v3d_u8  currentFrameCount = v3d_get_render_frame_count();
+    v3d_u32 status;
+
+    if (currentFrameCount > lastFrame || (currentFrameCount == 0 && lastFrame == 255))
+    {
+        V3D_CTL_INT_CLR = V3D_CTL_INT_STS; /* see v3d_wait_binning_timeout */
+        return 1;
+    }
+
+    status = V3D_CT1CS;
+    if (status & V3D_CTNCS_CTERR)
+        return 2;
+
+    return 0;
+}
 
 v3d_wait_result v3d_wait_render_timeout(v3d_u8 lastFrame)
 {
@@ -154,14 +184,18 @@ v3d_wait_result v3d_wait_render_timeout(v3d_u8 lastFrame)
         status = V3D_CT1CS;
         if (status & V3D_CTNCS_CTERR)
         {
+#ifndef MGLV3D_NO_FRAME_CENSUS
             g_mglv3d_render_wait_iterations = iterations;
+#endif
             D(("v3d_wait_render_timeout: CTERR detected\n"));
             return v3d_wait_result_error_detected;
         }
 
         if (++iterations > g_v3d_render_timeout_iterations)
         {
+#ifndef MGLV3D_NO_FRAME_CENSUS
             g_mglv3d_render_wait_iterations = iterations;
+#endif
 
             /* Where thread 1 stopped, sampled twice with real bridge reads in
              * between: unchanged = wedged at that address, advanced = the
@@ -183,7 +217,9 @@ v3d_wait_result v3d_wait_render_timeout(v3d_u8 lastFrame)
             return v3d_wait_result_timed_out;
         }
     }
+#ifndef MGLV3D_NO_FRAME_CENSUS
     g_mglv3d_render_wait_iterations = iterations;
+#endif
     V3D_CTL_INT_CLR = V3D_CTL_INT_STS; /* see v3d_wait_binning_timeout */
     return v3d_wait_result_success;
 }

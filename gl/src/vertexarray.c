@@ -42,12 +42,11 @@
  * write to).
  *
  * context->VertexArrayPipeline (defaults GL_TRUE, set by MGLSetState's
- * MGL_ARRAY_TRANSFORMATIONS, context.c) is stored but NOT consulted here --
- * the original used it to pick between the CPU-transform pipeline and a raw
- * hardware-array bypass; this port has no bypass to fall back to (see
- * above), so every array draw takes the gather path whatever its value.
- * GLLockArrays (vertexelements.c) does read it and refuses a lock while it
- * is GL_FALSE.
+ * MGL_ARRAY_TRANSFORMATIONS, context.c) selects between the gather path and
+ * the direct-record path. The original used it to pick between the
+ * CPU-transform pipeline and a raw hardware-array bypass; here GL_FALSE is
+ * the application promising its arrays are hardware-ready, which is what
+ * mglv3d_direct_arrays below tests and what GLLockArrays accepts.
  *
  * GL_INT vertex arrays: accepted, flagged AP_FIXPOINT in ArrayPointer.state,
  * and converted by the gather step. The original's "fixed-point" path
@@ -80,16 +79,57 @@ extern void d_DrawLines(GLcontext context);
 extern void d_DrawLineStrip(GLcontext context);
 extern void d_DrawLineLoop(GLcontext context);
 
-/* draw.c skips its per-vertex real-w scan while this is set. Every d_Draw*
- * call below draws only vertices GatherVertexFromArray or mglv3d_gather_fast
- * has just written, and both store w = q = 1.0f for a position of fewer than
- * 4 components. Set right before the call and cleared right after it, so no
- * other draw sees it (vertexelements.c keeps the same bracket). */
-extern int g_mglv3d_vb_affine;
+/* Tells draw.c where its real-w answer comes from for the draw inside the
+ * bracket: 1 when GatherVertexFromArray or mglv3d_gather_fast stored
+ * w = q = 1.0f for every vertex, 2 when a 4-component position array leaves
+ * only a scan. Cleared to 0 right after the call, which is what says "not an
+ * array draw, read context->VBRealW" (vertexelements.c keeps the same
+ * bracket; the values are documented at g_mglv3d_vb_gather itself). */
+extern int g_mglv3d_vb_gather;
 #define DRAW_GATHERED(call) \
-	do { g_mglv3d_vb_affine = (context->ArrayPointer.vertexsize < 4); call; g_mglv3d_vb_affine = 0; } while (0)
+	do { g_mglv3d_vb_gather = (context->ArrayPointer.vertexsize < 4) ? 1 : 2; call; g_mglv3d_vb_gather = 0; } while (0)
 
 extern unsigned long g_mglv3d_lock_epoch;   /* vertexelements.c */
+
+/* Can this draw's attribute records read the app's arrays directly?
+ *
+ * MGL_ARRAY_TRANSFORMATIONS off (context->VertexArrayPipeline GL_FALSE) is the
+ * app PROMISING its arrays are hardware-ready: little-endian float positions and
+ * texcoords, because V3D reads little-endian and the attribute record has no
+ * byte-order field. Colours are exempt -- a byte has no endianness.
+ *
+ * Everything below is a real restriction of this path, not caution:
+ *   - position must be 3 floats; 4 would need the real-w pre-multiply by q, and
+ *     no client array carries q.
+ *   - AP_FIXPOINT (GL_INT positions) would need ATTRIBUTE_INT and a different
+ *     record; AP_VOLATILE is the app saying it may overwrite the range after
+ *     the draw, which is exactly what this path cannot allow.
+ *   - colours must be 4 unsigned bytes in RGBA order: the hardware has no
+ *     swizzle, so ARGB/BGRA would arrive permuted.
+ *   - a texcoord array must supply at least the 2 components the record reads.
+ */
+int mglv3d_direct_arrays(GLcontext context)
+{
+	const MGLAPointer *ap = &context->ArrayPointer;
+
+	if (context->VertexArrayPipeline != GL_FALSE)
+		return 0;
+	if (ap->state & (AP_FIXPOINT | AP_VOLATILE))
+		return 0;
+	if (ap->verts == NULL || ap->vertexsize != 3)
+		return 0;
+	if (context->ClientState & GLCS_TEXTURE)
+	{
+		if (ap->texcoords == NULL || ap->texcoordsize < 2)
+			return 0;
+	}
+	if (context->ClientState & GLCS_COLOR)
+	{
+		if (ap->colors == NULL || ap->colormode != MGLA_COLOR_UBYTE_RGBA)
+			return 0;
+	}
+	return 1;
+}
 
 void GLEnableClientState(GLcontext context, GLenum state)
 {
@@ -609,10 +649,42 @@ void mglv3d_ub2f_sync(GLcontext context)
  * noinline: inlined into one of GLDrawArrays' loops, it would make every
  * GLDrawArrays call save and restore the FPU registers it uses.
  */
+/*
+ * MGL_ARRAY_TRANSFORMATIONS off promises the app's arrays are hardware-ready:
+ * LITTLE-ENDIAN floats, because V3D reads little-endian and an attribute record
+ * carries no byte-order field. The direct path honours that by letting the
+ * hardware read them. EVERY OTHER READER MUST HONOUR IT TOO -- a draw whose
+ * shape the records cannot serve still has to gather, and reading little-endian
+ * data as native is how it produced garbage geometry.
+ *
+ * `le` is decided once per vertex from context->VertexArrayPipeline, so the
+ * ordinary path keeps a single predictable branch and no swap.
+ *
+ * Bytes are exempt and are read directly: a byte has no byte order.
+ */
+static inline ULONG v_LoadU32(const void *p, int le)
+{
+	/* LE32 is inline asm -- rol.w/swap/rol.w, three instructions and no call
+	 * (v3d_types.h), the same one swap_float32_into_inline stores through. */
+	if (le)
+		return LE32(*(const ULONG *)p);
+	return *(const ULONG *)p;
+}
+
+static inline float v_LoadFloat(const void *p, int le)
+{
+	union { ULONG u; float f; } v;
+
+	v.u = v_LoadU32(p, le);
+	return v.f;
+}
+
 static __attribute__((noinline)) void GatherVertexFromArray(GLcontext context, int dstIndex, int srcIndex)
 {
 	MGLVertex *dst = &context->VertexBuffer[dstIndex];
 	float x, y, z, w;
+	/* The promise, read once: see v_LoadFloat above. */
+	const int le = (context->VertexArrayPipeline == GL_FALSE);
 	GLubyte *vbytes = context->ArrayPointer.verts + srcIndex * context->ArrayPointer.vertexstride;
 
 	if (context->ArrayPointer.state & AP_FIXPOINT)
@@ -621,19 +693,19 @@ static __attribute__((noinline)) void GatherVertexFromArray(GLcontext context, i
 		 * this file's header comment for the original's semantics. */
 		const GLint *vsrc = (const GLint*)vbytes;
 
-		x = (float)vsrc[0];
-		y = (float)vsrc[1];
-		z = (context->ArrayPointer.vertexsize >= 3) ? (float)vsrc[2] : 0.0f;
-		w = (context->ArrayPointer.vertexsize >= 4) ? (float)vsrc[3] : 1.0f;
+		x = (float)(GLint)v_LoadU32(&vsrc[0], le);
+		y = (float)(GLint)v_LoadU32(&vsrc[1], le);
+		z = (context->ArrayPointer.vertexsize >= 3) ? (float)(GLint)v_LoadU32(&vsrc[2], le) : 0.0f;
+		w = (context->ArrayPointer.vertexsize >= 4) ? (float)(GLint)v_LoadU32(&vsrc[3], le) : 1.0f;
 	}
 	else
 	{
 		const GLfloat *vsrc = (const GLfloat*)vbytes;
 
-		x = vsrc[0];
-		y = vsrc[1];
-		z = (context->ArrayPointer.vertexsize >= 3) ? vsrc[2] : 0.0f;
-		w = (context->ArrayPointer.vertexsize >= 4) ? vsrc[3] : 1.0f;
+		x = v_LoadFloat(&vsrc[0], le);
+		y = v_LoadFloat(&vsrc[1], le);
+		z = (context->ArrayPointer.vertexsize >= 3) ? v_LoadFloat(&vsrc[2], le) : 0.0f;
+		w = (context->ArrayPointer.vertexsize >= 4) ? v_LoadFloat(&vsrc[3], le) : 1.0f;
 	}
 
 	dst->bx = x; dst->by = y; dst->bz = z; dst->bw = w;
@@ -661,9 +733,9 @@ static __attribute__((noinline)) void GatherVertexFromArray(GLcontext context, i
 		const GLfloat *nsrc = (const GLfloat *)((const GLubyte *)context->NormalArrayPointer
 		                                        + srcIndex * context->NormalArrayStep);
 
-		context->NormalBuffer[dstIndex].x = nsrc[0];
-		context->NormalBuffer[dstIndex].y = nsrc[1];
-		context->NormalBuffer[dstIndex].z = nsrc[2];
+		context->NormalBuffer[dstIndex].x = v_LoadFloat(&nsrc[0], le);
+		context->NormalBuffer[dstIndex].y = v_LoadFloat(&nsrc[1], le);
+		context->NormalBuffer[dstIndex].z = v_LoadFloat(&nsrc[2], le);
 		dst->normal = dstIndex;
 	}
 	else
@@ -694,13 +766,15 @@ static __attribute__((noinline)) void GatherVertexFromArray(GLcontext context, i
 			case MGLA_COLOR_FLOAT_RGB:
 			{
 				GLfloat *c = (GLfloat*)csrc;
-				dst->color.r = c[0]; dst->color.g = c[1]; dst->color.b = c[2]; dst->color.a = 1.0f;
+				dst->color.r = v_LoadFloat(&c[0], le); dst->color.g = v_LoadFloat(&c[1], le);
+				dst->color.b = v_LoadFloat(&c[2], le); dst->color.a = 1.0f;
 				break;
 			}
 			case MGLA_COLOR_FLOAT_RGBA:
 			{
 				GLfloat *c = (GLfloat*)csrc;
-				dst->color.r = c[0]; dst->color.g = c[1]; dst->color.b = c[2]; dst->color.a = c[3];
+				dst->color.r = v_LoadFloat(&c[0], le); dst->color.g = v_LoadFloat(&c[1], le);
+				dst->color.b = v_LoadFloat(&c[2], le); dst->color.a = v_LoadFloat(&c[3], le);
 				break;
 			}
 			case MGLA_COLOR_UBYTE_RGB:
@@ -752,8 +826,8 @@ static __attribute__((noinline)) void GatherVertexFromArray(GLcontext context, i
 	if ((context->ClientState & GLCS_TEXTURE) && context->ArrayPointer.texcoords != NULL)
 	{
 		GLfloat *tsrc = (GLfloat*)(context->ArrayPointer.texcoords + srcIndex * context->ArrayPointer.texcoordstride);
-		dst->v.u0 = tsrc[0];
-		dst->v.v0 = (context->ArrayPointer.texcoordsize >= 2) ? tsrc[1] : 0.0f;
+		dst->v.u0 = v_LoadFloat(&tsrc[0], le);
+		dst->v.v0 = (context->ArrayPointer.texcoordsize >= 2) ? v_LoadFloat(&tsrc[1], le) : 0.0f;
 	}
 	else
 	{
@@ -774,8 +848,8 @@ static __attribute__((noinline)) void GatherVertexFromArray(GLcontext context, i
 	if ((context->ClientState & GLCS_TEXTURE1) && context->ArrayPointer.texcoords1 != NULL)
 	{
 		GLfloat *tsrc1 = (GLfloat*)(context->ArrayPointer.texcoords1 + srcIndex * context->ArrayPointer.texcoordstride1);
-		dst->v.u1 = tsrc1[0];
-		dst->v.v1 = (context->ArrayPointer.texcoordsize1 >= 2) ? tsrc1[1] : 0.0f;
+		dst->v.u1 = v_LoadFloat(&tsrc1[0], le);
+		dst->v.v1 = (context->ArrayPointer.texcoordsize1 >= 2) ? v_LoadFloat(&tsrc1[1], le) : 0.0f;
 	}
 	else
 	{
@@ -838,6 +912,17 @@ static int gf_decode(GLcontext context, gf_layout *L, int elem_snapshots)
 	 * all, which is the point -- the existing loops stay byte-identical.
 	 */
 	if ((context->ClientState & GLCS_NORMAL) && context->NormalArrayPointer != NULL)
+		return 0;
+
+	/*
+	 * MGL_ARRAY_TRANSFORMATIONS off means the arrays are LITTLE-ENDIAN floats
+	 * (see v_LoadFloat above GatherVertexFromArray). The specialised loops read
+	 * them natively and have no little-endian twin, so decline and let the
+	 * generic gather -- which honours the promise -- take it. This only costs a
+	 * draw the records could not serve anyway; one the records DO serve is not
+	 * gathered at all.
+	 */
+	if (context->VertexArrayPipeline == GL_FALSE)
 		return 0;
 
 	if (ap->vertexsize != 3)

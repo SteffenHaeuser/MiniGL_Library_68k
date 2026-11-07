@@ -68,6 +68,13 @@ v3d_wait_result v3d_wait_binning_timeout(V3DDevice* device, V3DFrame* frame, v3d
 
 v3d_u8 v3d_submit_render(v3d_address renderCommandListStart, v3d_address renderCommandListEnd);
 
+/* ONE non-blocking look at the render queue, for a caller that must not spin:
+ * 0 = still running, 1 = done, 2 = CTERR. Same completion test and same CTERR
+ * check as v3d_wait_render_timeout's loop body, executed once. The frame
+ * submission task (gl/src/context.c) uses it off a timer tick so an idle
+ * application's bitmap lock is released without a busy poll. */
+int v3d_poll_render(v3d_u8 lastFrame);
+
 v3d_wait_result v3d_wait_render_timeout(v3d_u8 lastFrame);
 
 #endif /* V3D_SUBMIT_TIMEOUT_H */

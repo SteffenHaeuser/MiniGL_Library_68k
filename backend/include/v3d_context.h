@@ -12,13 +12,13 @@
 
 /*
  * V3DContext -- replaces W3D_Context and the context struct of
- * an earlier library by the same author, which embedded "W3D_Context w3d" as
+ * the author's earlier rpiv3d.library, which embedded "W3D_Context w3d" as
  * its first member; V3DContext drops that embedding. The render-state fields
  * below (zmode/blend/alpha test/fixedcolor) are carried over from that
  * struct, since that state is backend-owned, not Warp3D-shaped --
  * only the container changed.
  *
- * The control-list buffers are persistent fields here; the earlier library
+ * The control-list buffers are persistent fields here; rpiv3d.library
  * allocated its buffers locally, per call, inside CL_Draw_Triangle
  * (`v3d_static_buffer abuffer[3]`).
  *
@@ -32,9 +32,9 @@
 #define V3D_MAX_TEXUNIT 2  /* must match MAX_TEXUNIT in gl/include/mgl/gl.h -- backend can't depend on gl.h, so kept in sync by convention/comment, not a shared include */
 
 /*
- * Initial capacity, per slot, of binning_buf and state_buf. Every draw
- * call writes fresh packets into both every frame, so their usage scales
- * with the number of draw calls per frame (state_buf's also with the
+ * Initial capacity, per slot, of binning_buf; state_buf has its own below.
+ * Every draw call writes fresh packets into both every frame, so their usage
+ * scales with the number of draw calls per frame (state_buf's also with the
  * vertices drawn). state_buf grows on demand through v3d_cl_claim_grow,
  * except for the attribute records glShaderStateAttributeRecord appends
  * after each shader state record. binning_buf, like render_buf and
@@ -44,6 +44,15 @@
  * gl_FramePresent), so this size is its headroom.
  */
 #define V3D_INITIAL_CL_BUFFER_SIZE 4194304
+
+/* STATE_BUF GETS ITS OWN, because it is the only one of the four that really
+ * grows, and 16 MB is where reVC settles after two doublings from 4 MB. Each
+ * of those doublings costs a DROPPED FRAME -- v3d_cl_claim_grow drops it at
+ * 14 of its 20 call sites -- plus a MEMF_CLEAR of the new block and a
+ * CachePreDMA over the whole old one. Steady state is unchanged, since
+ * capacity persists and v3d_cl_reset zeroes only `used`, so this moves the
+ * cost to context creation rather than adding to it. */
+#define V3D_INITIAL_STATE_BUFFER_SIZE 16777216
 
 /* render_buf/tile_list_buf have their OWN, smaller sizes: they hold only
  * the RENDER and INDIRECT lists gl_FramePresent builds for each pass,
@@ -154,7 +163,7 @@ struct V3DContext {
      * that distinction is called out explicitly on this platform. */
     int     zbuffer_bits;
 
-    /* persistent GPU memory pools -- sized once at context-create/resize, not per draw call like the earlier library's CL_Draw_Triangle did */
+    /* persistent GPU memory pools -- sized once at context-create/resize, not per draw call like rpiv3d.library's CL_Draw_Triangle did */
     v3d_mem zbuffer_mem;
     v3d_mem tile_state_mem;
     v3d_mem tile_alloc_mem;
@@ -165,7 +174,7 @@ struct V3DContext {
      * doesn't need to change what the rest of the code touches (the v3d_static_buffer).
      *
      * state_buf holds shader state and attribute records, uniforms and texture/sampler state --
-     * what the earlier library's `scl` (state control list, the 4th of CL_Draw_Triangle's
+     * what rpiv3d.library's `scl` (state control list, the 4th of CL_Draw_Triangle's
      * 4x4KB chunks) held -- plus each draw's vertex and index arrays (gl_EmitPrimitiveV3D). */
     /* Each of these 4 is a 2-element array, indexed by build_slot below;
      * gl_FramePresent alternates build_slot after every submitted pass.
@@ -182,19 +191,15 @@ struct V3DContext {
     v3d_static_buffer render_buf[2];
     v3d_static_buffer tile_list_buf[2];
     v3d_static_buffer state_buf[2];
-    v3d_static_buffer* current_buf;   /* points at whichever of the above is being written -- same pattern as the earlier library's SetBuffer()/context->currentBuf */
+    v3d_static_buffer* current_buf;   /* points at whichever of the above is being written -- same pattern as rpiv3d.library's SetBuffer()/context->currentBuf */
     v3d_u8 build_slot;   /* which slot [0]/[1] the CPU is currently building into */
 
-    /* A SINGLE render-completion flag, not per-CL-slot -- only one bitmap
-     * lock is ever in play, regardless of which of the 2 CL-buffer slots is
-     * currently being built into. A new render is never submitted while
-     * an older one is still unconfirmed (gl_FrameBegin always resolves
-     * render_pending before gl_FramePresent submits the next one), so
-     * at most one render is ever outstanding at a time -- one flag is
-     * both correct and sufficient. Tracking it per slot would be wrong:
-     * the slot about to be reused is 2 frames back, while the render
-     * still outstanding is 1 frame back, so the wait would be skipped and
-     * a second lock stacked on the same framebuffer. */
+    /* "A render is outstanding", not per-CL-slot: one bitmap lock is in play
+     * whichever of the 2 slots is being built into, and tracking it per slot
+     * would wait on the slot 2 frames back rather than the render 1 frame
+     * back. It does not say WHICH buffer that render targets, so it cannot
+     * answer "is the buffer about to be shown finished" -- that is
+     * GLcontext's BufRenderPending/BufRenderFrame (mgl/context.h). */
     v3d_u8 render_lastframe;
     v3d_u8 render_pending;
 
@@ -280,9 +285,9 @@ struct V3DContext {
      * in-progress pass for real (a genuine extra gl_FramePresent call) so
      * the caller gets a truly fresh binning pass.
      *
-     * In single-buffer mode there is no back buffer (double buffering is
-     * off unless the driver is built with MGLV3D_DOUBLE_BUFFER_ENABLED=1,
-     * context.c), so an early-finalized pass can't be allowed to store
+     * In single-buffer mode there is no back buffer (windowed mode always,
+     * and fullscreen unless 2 or more buffers were asked for), so an
+     * early-finalized pass can't be allowed to store
      * straight into the real, already-visible screen -- that flickers.
      * Instead it stores into scratch_color_mem, a driver-owned
      * system-memory buffer, and the next pass loads that color content back

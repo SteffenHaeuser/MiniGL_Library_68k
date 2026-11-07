@@ -54,7 +54,7 @@
 
 //
 // This file is the declarations/struct half of the header
-// an earlier library by the same author used, split out of its single-header
+// the author's earlier rpiv3d.library used, split out of its single-header
 // (#define V3D_IMPLEMENTATION) form so several .c files
 // can include it without one of them having to define V3D_IMPLEMENTATION
 // first. The function bodies live in v3d_hw.c, except the inline
@@ -110,7 +110,7 @@ typedef unsigned short v3d_uword;
 // time: many still carry the generator's declarations (e.g.
 // `v3d_uint operation : 8`), so check one against MESA's v3d_packet.xml and
 // the rules at v3d_indexed_prim_list before use.
-// The #pragma pack(push,1) below comes from the earlier library, where it
+// The #pragma pack(push,1) below comes from rpiv3d.library, where it
 // wrapped the #include of this file.
 #pragma pack(push,1)
 

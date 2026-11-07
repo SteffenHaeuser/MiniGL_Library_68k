@@ -13,18 +13,18 @@
  * out-of-memory (OOM) spill handling.
  *
  * Sizing formulas for zbuffer/tile_state/tile_alloc match the
- * CL_Draw_Triangle of an earlier library by the same author, with two
+ * CL_Draw_Triangle of the author's earlier rpiv3d.library, with two
  * deliberate changes: the zbuffer's bytes-per-pixel factor follows
- * zbuffer_bits (the earlier library fixes it at 2; see
+ * zbuffer_bits (rpiv3d.library fixes it at 2; see
  * v3d_frame_compute_pool_sizes), and tile_alloc's size drops
- * the earlier library's extra "+= 1024*1024" margin, matching MESA's own
+ * rpiv3d.library's extra "+= 1024*1024" margin, matching MESA's own
  * production alloc_tile_state(), which uses exactly tilesX*tilesY*64,
  * align(4096), +8192, +512*1024, with no further margin; MESA's comments
  * explain each term (8192 = the PTB's first two automatic chunk allocations,
  * so OOM isn't hit immediately even with zero real geometry; 512*1024 = perf
  * margin, not correctness). Real robustness beyond that initial size comes
  * from the OOM-interrupt spill mechanism below, not from over-provisioning
- * upfront -- so the earlier library's extra 1MB isn't needed once spill handling
+ * upfront -- so rpiv3d.library's extra 1MB isn't needed once spill handling
  * exists.
  *
  * OOM handling: V3D_CTL_INT_STS bit V3D_INT_OUTOMEM (v3d_regs.h, cross-

@@ -56,15 +56,25 @@ extern void d_DrawLineStrip(GLcontext context);
 extern void d_DrawLineLoop(GLcontext context);
 extern void d_DrawTrianglesLocked(GLcontext context, int nidx, GLenum type, const GLvoid *indices, int first);
 
-/* draw.c skips its per-vertex real-w scan while this is set. Every d_Draw*
- * call below draws only vertices GatherVertexFromIndex or a specialised
- * gather (vertexarray.c) has just written, and both store w = q = 1.0f for a
- * position of fewer than 4 components. Set right before the call and cleared
- * right after it, so no other draw sees it (vertexarray.c keeps the same
- * bracket). */
-extern int g_mglv3d_vb_affine;
+/* Tells draw.c where its real-w answer comes from for the draw inside the
+ * bracket: 1 when GatherVertexFromIndex or a specialised gather
+ * (vertexarray.c) stored w = q = 1.0f for every vertex, 2 when a 4-component
+ * position array leaves only a scan. Cleared to 0 right after the call, which
+ * is what says "not an array draw, read context->VBRealW" (vertexarray.c
+ * keeps the same bracket; the values are documented at g_mglv3d_vb_gather). */
+extern int g_mglv3d_vb_gather;
+extern int g_mglv3d_direct;		/* draw.c */
+extern int g_mglv3d_direct_base;	/* draw.c */
+extern int mglv3d_direct_arrays(GLcontext context);	/* vertexarray.c */
+extern int mglv3d_direct_shape(GLcontext context);	/* draw.c */
+/* `base` is the draw's index bias: what element of the app's arrays the packed
+ * buffers start at. draw.c offsets a client-array record's address by it. */
+#define DRAW_DIRECT(base, call) \
+	do { g_mglv3d_vb_gather = 1; g_mglv3d_direct = 1; g_mglv3d_direct_base = (base); \
+	     call; \
+	     g_mglv3d_direct = 0; g_mglv3d_vb_gather = 0; } while (0)
 #define DRAW_GATHERED(call) \
-	do { g_mglv3d_vb_affine = (context->ArrayPointer.vertexsize < 4); call; g_mglv3d_vb_affine = 0; } while (0)
+	do { g_mglv3d_vb_gather = (context->ArrayPointer.vertexsize < 4) ? 1 : 2; call; g_mglv3d_vb_gather = 0; } while (0)
 
 /* vertexarray.c: the byte-to-float table and its FPCR sync, and the
  * specialised gathers (see mglv3d_gather_fast there). */
@@ -122,10 +132,42 @@ static int ReadIndex(GLenum type, const GLvoid *indices, int i)
  * noinline: inlined into one of GLDrawElements' loops, it would make every
  * GLDrawElements call save and restore the FPU registers it uses.
  */
+/*
+ * MGL_ARRAY_TRANSFORMATIONS off promises the app's arrays are hardware-ready:
+ * LITTLE-ENDIAN floats, because V3D reads little-endian and an attribute record
+ * carries no byte-order field. The direct path honours that by letting the
+ * hardware read them. EVERY OTHER READER MUST HONOUR IT TOO -- a draw whose
+ * shape the records cannot serve still has to gather, and reading little-endian
+ * data as native is how it produced garbage geometry.
+ *
+ * `le` is decided once per vertex from context->VertexArrayPipeline, so the
+ * ordinary path keeps a single predictable branch and no swap.
+ *
+ * Bytes are exempt and are read directly: a byte has no byte order.
+ */
+static inline ULONG v_LoadU32(const void *p, int le)
+{
+	/* LE32 is inline asm -- rol.w/swap/rol.w, three instructions and no call
+	 * (v3d_types.h), the same one swap_float32_into_inline stores through. */
+	if (le)
+		return LE32(*(const ULONG *)p);
+	return *(const ULONG *)p;
+}
+
+static inline float v_LoadFloat(const void *p, int le)
+{
+	union { ULONG u; float f; } v;
+
+	v.u = v_LoadU32(p, le);
+	return v.f;
+}
+
 static __attribute__((noinline)) void GatherVertexFromIndex(GLcontext context, int dstIndex, int srcIndex, int elemPos)
 {
 	MGLVertex *dst = &context->VertexBuffer[dstIndex];
 	float x, y, z, w;
+	/* The promise, read once: see v_LoadFloat above. */
+	const int le = (context->VertexArrayPipeline == GL_FALSE);
 	GLubyte *vbytes = context->ArrayPointer.verts + srcIndex * context->ArrayPointer.vertexstride;
 
 	if (context->ArrayPointer.state & AP_FIXPOINT)
@@ -135,19 +177,19 @@ static __attribute__((noinline)) void GatherVertexFromIndex(GLcontext context, i
 		 * explained in vertexarray.c's header comment. */
 		const GLint *vsrc = (const GLint*)vbytes;
 
-		x = (float)vsrc[0];
-		y = (float)vsrc[1];
-		z = (context->ArrayPointer.vertexsize >= 3) ? (float)vsrc[2] : 0.0f;
-		w = (context->ArrayPointer.vertexsize >= 4) ? (float)vsrc[3] : 1.0f;
+		x = (float)(GLint)v_LoadU32(&vsrc[0], le);
+		y = (float)(GLint)v_LoadU32(&vsrc[1], le);
+		z = (context->ArrayPointer.vertexsize >= 3) ? (float)(GLint)v_LoadU32(&vsrc[2], le) : 0.0f;
+		w = (context->ArrayPointer.vertexsize >= 4) ? (float)(GLint)v_LoadU32(&vsrc[3], le) : 1.0f;
 	}
 	else
 	{
 		const GLfloat *vsrc = (const GLfloat*)vbytes;
 
-		x = vsrc[0];
-		y = vsrc[1];
-		z = (context->ArrayPointer.vertexsize >= 3) ? vsrc[2] : 0.0f;
-		w = (context->ArrayPointer.vertexsize >= 4) ? vsrc[3] : 1.0f;
+		x = v_LoadFloat(&vsrc[0], le);
+		y = v_LoadFloat(&vsrc[1], le);
+		z = (context->ArrayPointer.vertexsize >= 3) ? v_LoadFloat(&vsrc[2], le) : 0.0f;
+		w = (context->ArrayPointer.vertexsize >= 4) ? v_LoadFloat(&vsrc[3], le) : 1.0f;
 	}
 
 	dst->bx = x; dst->by = y; dst->bz = z; dst->bw = w;
@@ -162,9 +204,9 @@ static __attribute__((noinline)) void GatherVertexFromIndex(GLcontext context, i
 		const GLfloat *nsrc = (const GLfloat *)((const GLubyte *)context->NormalArrayPointer
 		                                        + srcIndex * context->NormalArrayStep);
 
-		context->NormalBuffer[dstIndex].x = nsrc[0];
-		context->NormalBuffer[dstIndex].y = nsrc[1];
-		context->NormalBuffer[dstIndex].z = nsrc[2];
+		context->NormalBuffer[dstIndex].x = v_LoadFloat(&nsrc[0], le);
+		context->NormalBuffer[dstIndex].y = v_LoadFloat(&nsrc[1], le);
+		context->NormalBuffer[dstIndex].z = v_LoadFloat(&nsrc[2], le);
 		dst->normal = dstIndex;
 	}
 	else
@@ -195,13 +237,15 @@ static __attribute__((noinline)) void GatherVertexFromIndex(GLcontext context, i
 			case MGLA_COLOR_FLOAT_RGB:
 			{
 				GLfloat *c = (GLfloat*)csrc;
-				dst->color.r = c[0]; dst->color.g = c[1]; dst->color.b = c[2]; dst->color.a = 1.0f;
+				dst->color.r = v_LoadFloat(&c[0], le); dst->color.g = v_LoadFloat(&c[1], le);
+				dst->color.b = v_LoadFloat(&c[2], le); dst->color.a = 1.0f;
 				break;
 			}
 			case MGLA_COLOR_FLOAT_RGBA:
 			{
 				GLfloat *c = (GLfloat*)csrc;
-				dst->color.r = c[0]; dst->color.g = c[1]; dst->color.b = c[2]; dst->color.a = c[3];
+				dst->color.r = v_LoadFloat(&c[0], le); dst->color.g = v_LoadFloat(&c[1], le);
+				dst->color.b = v_LoadFloat(&c[2], le); dst->color.a = v_LoadFloat(&c[3], le);
 				break;
 			}
 			case MGLA_COLOR_UBYTE_RGB:
@@ -253,8 +297,8 @@ static __attribute__((noinline)) void GatherVertexFromIndex(GLcontext context, i
 	if ((context->ClientState & GLCS_TEXTURE) && context->ArrayPointer.texcoords != NULL)
 	{
 		GLfloat *tsrc = (GLfloat*)(context->ArrayPointer.texcoords + srcIndex * context->ArrayPointer.texcoordstride);
-		dst->v.u0 = tsrc[0];
-		dst->v.v0 = (context->ArrayPointer.texcoordsize >= 2) ? tsrc[1] : 0.0f;
+		dst->v.u0 = v_LoadFloat(&tsrc[0], le);
+		dst->v.v0 = (context->ArrayPointer.texcoordsize >= 2) ? v_LoadFloat(&tsrc[1], le) : 0.0f;
 	}
 	else if (elemPos >= 0)
 	{
@@ -288,8 +332,8 @@ static __attribute__((noinline)) void GatherVertexFromIndex(GLcontext context, i
 	if ((context->ClientState & GLCS_TEXTURE1) && context->ArrayPointer.texcoords1 != NULL)
 	{
 		GLfloat *tsrc1 = (GLfloat*)(context->ArrayPointer.texcoords1 + srcIndex * context->ArrayPointer.texcoordstride1);
-		dst->v.u1 = tsrc1[0];
-		dst->v.v1 = (context->ArrayPointer.texcoordsize1 >= 2) ? tsrc1[1] : 0.0f;
+		dst->v.u1 = v_LoadFloat(&tsrc1[0], le);
+		dst->v.v1 = (context->ArrayPointer.texcoordsize1 >= 2) ? v_LoadFloat(&tsrc1[1], le) : 0.0f;
 	}
 	else
 	{
@@ -298,6 +342,226 @@ static __attribute__((noinline)) void GatherVertexFromIndex(GLcontext context, i
 	}
 }
 
+
+
+/*
+ * CHUNKED LOCKED GATHER.
+ *
+ * A lock too wide for one gather is drawn as a sequence of RUNS. Each run is as
+ * many consecutive triangles as keep their combined index span inside
+ * chunk_cap: gather that span once, draw the run from it, carry on. The run is
+ * a slice of the caller's own index array, so nothing is copied and no triangle
+ * can fall between two draws.
+ *
+ * A lone triangle whose three indices span more than one gather cannot be drawn
+ * this way at all and takes the per-index path by itself.
+ */
+int g_mglv3d_chunk_drawn = 0;     /* draws that took the run loop */
+int g_mglv3d_chunk_runs = 0;      /* locked runs emitted by those draws */
+int g_mglv3d_chunk_single = 0;    /* lone triangles too wide for any gather */
+int g_mglv3d_chunk_onerun = 0;    /* draws whose whole span fit one gather */
+int g_mglv3d_chunk_bailed = 0;    /* partitions priced and refused */
+int g_mglv3d_lock_calls = 0;      /* every DrawLockedTriangles entry */
+int g_mglv3d_lock_wide = 0;       /* ... whose range exceeds chunk_cap */
+int g_mglv3d_lock_maxverts = 0;   /* the widest range seen */
+
+/* The address of index i, so a run can be handed to d_DrawTrianglesLocked as a
+ * slice of the caller's array rather than copied out of it. */
+static const GLvoid *IndexAt(GLenum type, const GLvoid *indices, int i)
+{
+	switch (type)
+	{
+		case GL_UNSIGNED_BYTE:  return (const GLvoid *)((const GLubyte  *)indices + i);
+		case GL_UNSIGNED_SHORT: return (const GLvoid *)((const GLushort *)indices + i);
+		default:                return (const GLvoid *)((const GLuint   *)indices + i);
+	}
+}
+
+static __attribute__((noinline)) int
+DrawLockedRuns(GLcontext context, int n, GLenum type, const GLvoid *indices,
+               int chunk_cap, int first, int nverts)
+{
+	int i = 0;
+	int k, span, lo, hi;
+
+	/* WIDE LOCK: one scan for both answers. Validation is exactly that the
+	 * index range lies inside the lock, so the loop that checks it already
+	 * has lo and hi. The narrow switch below is left alone: it runs for every
+	 * locked draw the games make and never needs the range (this is that
+	 * scan, moved here so the hot path does not step over it). */
+
+	switch (type)
+	{
+		case GL_UNSIGNED_BYTE:
+		{
+			const GLubyte *p = (const GLubyte *)indices;
+
+			lo = hi = (int)p[0];
+			for (i = 0; i < n; i++)
+			{
+				int v;
+
+				if ((GLuint)((int)p[i] - first) >= (GLuint)nverts) return 0;
+				v = (int)p[i];
+				if (v < lo) lo = v;
+				if (v > hi) hi = v;
+			}
+			break;
+		}
+		case GL_UNSIGNED_SHORT:
+		{
+			const GLushort *p = (const GLushort *)indices;
+
+			lo = hi = (int)p[0];
+			for (i = 0; i < n; i++)
+			{
+				int v;
+
+				if ((GLuint)((int)p[i] - first) >= (GLuint)nverts) return 0;
+				v = (int)p[i];
+				if (v < lo) lo = v;
+				if (v > hi) hi = v;
+			}
+			break;
+		}
+		default:
+		{
+			const GLuint *p = (const GLuint *)indices;
+
+			/* The cast is safe only after the compare: it has proved the
+			 * index is inside the lock, and nverts is at most 65536. */
+			if (p[0] - (GLuint)first >= (GLuint)nverts) return 0;
+			lo = hi = (int)p[0];
+			for (i = 0; i < n; i++)
+			{
+				int v;
+
+				if (p[i] - (GLuint)first >= (GLuint)nverts) return 0;
+				v = (int)p[i];
+				if (v < lo) lo = v;
+				if (v > hi) hi = v;
+			}
+			break;
+		}
+	}
+
+	/* lo and hi come from the caller's validation scan -- the same walk, so
+	 * the range costs nothing here. When it fits one gather there is nothing
+	 * to chunk, and that is the case coherent geometry hits. */
+	span = hi - lo + 1;
+	if (span <= chunk_cap)
+	{
+		/* A fresh epoch: these packed positions belong to this span
+		 * alone, and draw.c's s_lockpos keys on the epoch already. */
+		g_mglv3d_lock_epoch++;
+		{
+			/* THE CHEAP HALF OF THE TEST FIRST. mglv3d_direct_arrays is in
+			 * vertexarray.c and this is vertexelements.c, so with no LTO it is
+			 * a real jsr on every locked draw, to be told 0 for every
+			 * application that has not disabled MGL_ARRAY_TRANSFORMATIONS --
+			 * which is all of them. That test is the function's own first
+			 * line, so asking it here costs a load and a branch instead. */
+			int direct = (context->VertexArrayPipeline == GL_FALSE)
+			             && mglv3d_direct_arrays(context)
+			             && mglv3d_direct_shape(context);
+
+			if (!direct && !mglv3d_gather_fast(context, lo, span))
+				for (k = 0; k < span; k++)
+					GatherVertexFromIndex(context, k, lo + k, -1);
+			context->VertexBufferPointer = span;
+			if (direct)
+				DRAW_DIRECT(lo, d_DrawTrianglesLocked(context, n, type, indices, lo));
+			else
+				DRAW_GATHERED(d_DrawTrianglesLocked(context, n, type, indices, lo));
+		}
+#ifdef MGLV3D_CHUNK_STATS
+		g_mglv3d_chunk_onerun++;
+		g_mglv3d_chunk_runs++;
+		g_mglv3d_chunk_drawn++;
+#endif
+		return 1;
+	}
+
+	/* Several runs. They gather about `span` vertices between them, where the
+	 * unlocked path copies one per index, so splitting can only pay while
+	 * span < n. The second test bounds the run count: runs tile the span for
+	 * coherent indices, so this keeps them to about eight, and catches
+	 * indices that alternate between distant clusters -- a small span there
+	 * still produces long runs. Both come from a scan already done. */
+	if (span >= n || span > 8 * chunk_cap)
+	{
+#ifdef MGLV3D_CHUNK_STATS
+		g_mglv3d_chunk_bailed++;
+#endif
+		return 0;
+	}
+
+	while (i < n)
+	{
+		int lo, hi, j, span, k;
+		int b = ReadIndex(type, indices, i + 1);
+		int c = ReadIndex(type, indices, i + 2);
+
+		lo = hi = ReadIndex(type, indices, i);
+		if (b < lo) lo = b;
+		if (b > hi) hi = b;
+		if (c < lo) lo = c;
+		if (c > hi) hi = c;
+
+		if (hi - lo + 1 > chunk_cap)
+		{
+			/* This one triangle reaches further than a gather can hold. */
+#ifdef MGLV3D_CHUNK_STATS
+			g_mglv3d_chunk_single++;
+#endif
+			for (k = 0; k < 3; k++)
+				GatherVertexFromIndex(context, k, ReadIndex(type, indices, i + k), -1);
+			context->VertexBufferPointer = 3;
+			DRAW_GATHERED(d_DrawTriangles(context));
+			i += 3;
+			continue;
+		}
+
+		/* Take further triangles while the run's whole span still fits. */
+		for (j = i + 3; j + 3 <= n; j += 3)
+		{
+			int nlo = lo, nhi = hi;
+			int t;
+
+			for (k = 0; k < 3; k++)
+			{
+				t = ReadIndex(type, indices, j + k);
+				if (t < nlo) nlo = t;
+				if (t > nhi) nhi = t;
+			}
+
+			if (nhi - nlo + 1 > chunk_cap)
+				break;
+
+			lo = nlo;
+			hi = nhi;
+		}
+
+		span = hi - lo + 1;
+		g_mglv3d_lock_epoch++;   /* see the single-gather case */
+		if (!mglv3d_gather_fast(context, lo, span))
+			for (k = 0; k < span; k++)
+				GatherVertexFromIndex(context, k, lo + k, -1);
+
+		context->VertexBufferPointer = span;
+		DRAW_GATHERED(d_DrawTrianglesLocked(context, j - i, type,
+		                                    IndexAt(type, indices, i), lo));
+#ifdef MGLV3D_CHUNK_STATS
+		g_mglv3d_chunk_runs++;
+#endif
+		i = j;
+	}
+
+#ifdef MGLV3D_CHUNK_STATS
+	g_mglv3d_chunk_drawn++;
+#endif
+	return 1;
+}
 
 /*
  * GL_TRIANGLES inside a lock, see g_mglv3d_lock_epoch above. Returns 0, having
@@ -311,10 +575,35 @@ static int DrawLockedTriangles(GLcontext context, int count, GLenum type, const 
 	int nverts = (int)context->ArrayPointer.locksize;
 	int n = (count / 3) * 3;
 	int i;
+	int direct;
 
-	if (n == 0 || nverts <= 0 || nverts > chunk_cap || nverts > 65536 ||
+	if (n == 0 || nverts <= 0 || nverts > 65536 ||
 	    context->ArrayPointer.vertexsize >= 4)
 		return 0;
+
+#ifdef MGLV3D_CHUNK_STATS
+	g_mglv3d_lock_calls++;
+	if (nverts > g_mglv3d_lock_maxverts)
+		g_mglv3d_lock_maxverts = nverts;
+	if (nverts > chunk_cap)
+		g_mglv3d_lock_wide++;
+#endif
+
+	/* Decided here, because it decides the chunking too. The promise is tested
+	 * before the call for the reason given at the other call site above. */
+	direct = (context->VertexArrayPipeline == GL_FALSE)
+	         && mglv3d_direct_arrays(context)
+	         && mglv3d_direct_shape(context);
+
+	/* chunk_cap bounds the GATHER to the vertex buffer. A direct draw does not
+	 * gather, so the whole lock goes out as one prim list however wide it is --
+	 * which is what lets an application lock a whole geometry once instead of
+	 * carving it into <=1024-vertex windows itself. The limits that do apply
+	 * were checked above: nverts <= 65536, and the prim list's 16-bit
+	 * indices. */
+	if (!direct && nverts > chunk_cap)
+		return DrawLockedRuns(context, n, type, indices, chunk_cap,
+		                      first, nverts);
 
 	/* Unsigned compare: below `first` wraps to a huge value. */
 	switch (type)
@@ -342,17 +631,28 @@ static int DrawLockedTriangles(GLcontext context, int count, GLenum type, const 
 		}
 	}
 
-	if (mglv3d_gather_fast(context, first, nverts))
+	/* THE DECISION IS MADE HERE, BEFORE THE GATHER IT SKIPS. mglv3d_direct_shape
+	 * is stricter than the emitter's own predicate on purpose: a gather skipped
+	 * for a draw the emitter then declines leaves the emitter packing from a
+	 * vertex buffer nobody filled, which is exactly how this path produced
+	 * garbage before. Everything the records read is the app's own array. */
+	if (!direct)
 	{
-	}
-	else
-	{
-		for (i = 0; i < nverts; i++)
-			GatherVertexFromIndex(context, i, first + i, -1);
+		if (mglv3d_gather_fast(context, first, nverts))
+		{
+		}
+		else
+		{
+			for (i = 0; i < nverts; i++)
+				GatherVertexFromIndex(context, i, first + i, -1);
+		}
 	}
 
 	context->VertexBufferPointer = nverts;
-	DRAW_GATHERED(d_DrawTrianglesLocked(context, n, type, indices, first));
+	if (direct)
+		DRAW_DIRECT(first, d_DrawTrianglesLocked(context, n, type, indices, first));
+	else
+		DRAW_GATHERED(d_DrawTrianglesLocked(context, n, type, indices, first));
 	return 1;
 }
 
@@ -776,12 +1076,9 @@ void GLLockArrays(GLcontext context, GLuint first, GLsizei count)
 		return;
 	}
 
-	if (context->VertexArrayPipeline == GL_FALSE)
-	{
-		GLFlagError(context, 1, GL_INVALID_OPERATION);
-		return;
-	}
-
+	/* MGL_ARRAY_TRANSFORMATIONS off still takes a lock: with the records
+	 * pointing at the app's own arrays, the lock is what promises the data
+	 * stays put while the frame renders. */
 	context->ArrayPointer.lockfirst = first;
 	context->ArrayPointer.locksize  = count;
 	g_mglv3d_lock_epoch++;

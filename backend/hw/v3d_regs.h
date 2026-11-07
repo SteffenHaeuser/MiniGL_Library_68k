@@ -118,8 +118,33 @@
 #define V3D_SRQCS	*(volatile uint32_t*)(V3D_BASE+0x0043c)	// QPU User Program Request Control and Status
 #define V3D_VPACNTL	*(volatile uint32_t*)(V3D_BASE+0x00500)	// VPM Allocator Control
 #define V3D_VPMBASE	*(volatile uint32_t*)(V3D_BASE+0x00504)	// VPM base (user) memory reservation
+/*
+ * THE V3D_PCTR* BLOCK BELOW IS THE V3D 3.x LAYOUT AND THIS CORE IS 4.2.
+ * The kernel's own drivers/gpu/drm/v3d/v3d_regs.h names these exact offsets
+ * V3D_V3_PCTR_0_CLR (0x670), V3D_V3_PCTR_0_EN (0x674) and
+ * V3D_V3_PCTR_0_PCTRS0 (0x684) -- and BIT(31) there is V3D_V3_PCTR_0_EN_ENABLE,
+ * which is why the "undocumented MSB" below behaves as an enable.
+ *
+ * On 4.2 the whole block moved. 0x670 and 0x674 are SRC_16_19 and SRC_20_23,
+ * so writing an enable mask there sets event sources on counters nobody reads
+ * and never enables anything. Use the V3D_V4_PCTR_* definitions after this
+ * block; these are kept only because the stale init path still writes them.
+ */
 #define V3D_PCTRC	*(volatile uint32_t*)(V3D_BASE+0x00670)	// Performance Counter Clear
 #define V3D_PCTRE	*(volatile uint32_t*)(V3D_BASE+0x00674)	// Performance Counter Enables
+
+/*
+ * V3D 4.x performance counters. Event numbers are PACKED FOUR TO A WORD,
+ * 7 bits each below V3D 7.1 (V3D_PCTR_S0_MASK and friends), instead of one
+ * register per counter; the counters themselves are 4 bytes apart, not 8.
+ * Clear, overflow and enable are three separate registers and all three are
+ * written, in that order, as Mesa's simulator_perfmon_start does.
+ */
+#define V3D_V4_PCTR_EN       *(volatile uint32_t*)(V3D_BASE+0x00650)
+#define V3D_V4_PCTR_CLR      *(volatile uint32_t*)(V3D_BASE+0x00654)
+#define V3D_V4_PCTR_OVERFLOW *(volatile uint32_t*)(V3D_BASE+0x00658)
+#define V3D_V4_PCTR_SRC(w)   *(volatile uint32_t*)(V3D_BASE+0x00660+(w)*4)
+#define V3D_V4_PCTR(n)       *(volatile uint32_t*)(V3D_BASE+0x00680+(n)*4)
 #define V3D_PCTR(n) *(volatile uint32_t*)(V3D_BASE+0x00680+(n)*8)
 #define V3D_PCTRS(n)*(volatile uint32_t*)(V3D_BASE+0x00684+(n)*8)
 #define V3D_PCTR0	*(volatile uint32_t*)(V3D_BASE+0x00680)	// Performance Counter Count 0

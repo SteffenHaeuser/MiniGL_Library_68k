@@ -250,7 +250,7 @@ typedef struct GLarray_t
  * It is V3D 4.2's OWN LIMIT, 4096, and not a figure chosen here. A lower value
  * makes glTexImage2D refuse textures the hardware samples perfectly well, with
  * GL_INVALID_VALUE and no upload, so the draw shows blank geometry instead of
- * failing loudly: a client application's credits scroller alone is 512x2048, and it is the
+ * failing loudly: glxsglut's credits scroller alone is 512x2048, and it is the
  * only one of its 121 textures above 1024.
  *
  * 4096 agrees with MESA: V3D_MAX_MIP_LEVELS is 13 (v3d_limits.h), i.e. 4096
@@ -570,7 +570,7 @@ struct GLcontext_t
 	GLenum                  LockMode;
 	LockTimeHandle          LockTime;
 #endif
-	GLboolean               DoSync;       /* stored by MGLEnableSync, no effect: the buffer count decides vsync */
+	GLboolean               DoSync;       /* MGLEnableSync: WaitTOF before each render submit. Off by default */
 
 	GLenum                  TexEnv[MAX_TEXUNIT];
 	GLenum                  CurTexEnv;
@@ -588,8 +588,8 @@ struct GLcontext_t
 	 * down (unused_5, unused_6); reuse those before appending.
 	 */
 	/* Buffer count the application ASKED mglChooseNumberOfBuffers for, not the
-	 * count it got: every request is downgraded to 1 unless the library is built
-	 * with MGLV3D_DOUBLE_BUFFER_ENABLED (context.c). glDrawBuffer/glReadBuffer
+	 * count it got: windowed mode is always single-buffered, and fullscreen gives
+	 * 2 for any request of 2 or more. glDrawBuffer/glReadBuffer
 	 * validate the BACK names against this, so a program that asked for double
 	 * buffering may name the second buffer and one that never asked still gets
 	 * GL 1.1's GL_INVALID_OPERATION. Reused from the reserved slots below. */
@@ -1008,6 +1008,114 @@ struct GLcontext_t
 	 * offsets into already-compiled clients, so nothing may move.
 	 */
 	GLfloat     TexEnvColor[MAX_TEXUNIT][4];
+
+	/*
+	 * The frame submission task (context.c). ONE pointer, so the struct grows
+	 * by a word and nothing already in it moves -- minigl.h's inlines bake
+	 * GLcontext offsets into already-compiled clients. Everything the task
+	 * needs lives in the privately allocated struct behind it, which no client
+	 * header describes.
+	 */
+	struct MGLSubmitter *   submitter;
+
+	/*
+	 * Double buffering: each ScreenBuffer's base address and stride, read once
+	 * in vid_OpenDisplay. The bitmaps live as long as the screen once each has
+	 * been displayed, so the flip points vmembase at the new back buffer by
+	 * assignment rather than taking a lock per frame. Appended for the same
+	 * reason as submitter above.
+	 */
+	ULONG                   BufVmembase[3];
+	ULONG                   BufBprow[3];
+
+	/*
+	 * TRUE once a vertex in VertexBuffer carries w != 1 or q != 1, which is
+	 * what selects draw.c's real-w shader pair. GLVertex4f sets it from the
+	 * two words it has just stored and GLBegin clears it, so a draw reads the
+	 * answer instead of scanning for it. Appended for the same reason as
+	 * submitter above.
+	 */
+	GLboolean               VBRealW;
+
+	/*
+	 * The asynchronous flip. dbufPort receives ChangeScreenBuffer's
+	 * SafeMessage, which says the buffer that flip displaced is off display
+	 * and can be drawn into. NULL in single-buffer mode and when the port
+	 * could not be made, which leaves the flip synchronous. Appended for the
+	 * same reason as submitter above.
+	 */
+	struct MsgPort *        dbufPort;
+
+	/*
+	 * How many flips have been queued whose SafeMessage has not come back.
+	 * The frame blocks only while this reaches NumBuffers - 1, which at three
+	 * buffers happens only when the application outruns the display.
+	 */
+	int                     flipsOut;
+
+	/*
+	 * The buffer on display. Tracked rather than derived: 1 - BufNr is only
+	 * the other buffer when there are two of them.
+	 */
+	int                     ShownNr;
+
+	/*
+	 * The HVS display-list layout, discovered at open (mgl_FindPlaneWord) and
+	 * all zero when it was not. hvsAddrWord is the index of the plane's pixel
+	 * address within a list -- 6 on a scaled screen, 5 on a native one -- and
+	 * hvsList holds the offset of each list copy, of which the card keeps two
+	 * while its vertical blank interrupt is live. ImmediateFlip says the flip
+	 * writes those words itself instead of calling ChangeScreenBuffer.
+	 */
+	ULONG                   hvsList[2];
+	int                     hvsLists;
+	int                     hvsAddrWord;
+	GLboolean               ImmediateFlip;
+
+	/* How often the plane's address word held one of our other buffers rather
+	 * than the one being displaced, and the flip adopted it instead of giving
+	 * up. Nonzero means something outside this driver writes that word. */
+	int                     hvsResyncs;
+
+	/*
+	 * What the frame tests, instead of DoSync itself: the vsync wait is
+	 * redundant once the flip is asynchronous, because the SafeMessage the
+	 * frame collects already says the buffer it is about to render into is
+	 * off display. Resolved by mgl_ResolveSyncWait on every path that can
+	 * change DoSync, the buffer count or the port, so the frame still reads
+	 * one boolean.
+	 */
+	GLboolean               SyncWait;
+
+	/*
+	 * Which buffer each outstanding render targets, and the render frame
+	 * count to wait on for it. backend.render_pending says one is outstanding
+	 * but not which, which is all the flip needs while it waits for the render
+	 * it has itself just submitted. The count is monotonic, so passing a later
+	 * stamp implies every earlier one.
+	 */
+	GLboolean               BufRenderPending[3];
+	GLubyte                 BufRenderFrame[3];
+
+	/*
+	 * Flipping one frame behind: the buffer rendered last frame, held back so
+	 * this frame's render has somewhere to run while the display changes.
+	 * -1 = nothing held back. FlipBehind is the resolved "three buffers and
+	 * our own plane write", so the frame tests one boolean.
+	 */
+	int                     PendingShow;
+	GLboolean               FlipBehind;
+
+	/*
+	 * The HVS plane is not ours at the moment -- another screen owns it, which
+	 * is what opening or closing one does. The layout (hvsAddrWord, the word
+	 * index) is kept so recovery is a couple of reads rather than a re-sample,
+	 * and ImmediateFlip stays off only while this is set.
+	 */
+	GLboolean               hvsLost;
+
+	/* Throttles the probe below: 24 reads over the bridge is cheap, not free. */
+	int                     hvsProbe;
 
 };
 

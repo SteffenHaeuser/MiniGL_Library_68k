@@ -11,13 +11,13 @@
 
 /*
  * zbuffer/tile_state/tile_alloc need their base address 4096-aligned.
- * Matches an earlier library by the same author exactly: over-allocate by
+ * Matches the author's earlier rpiv3d.library exactly: over-allocate by
  * 4096 bytes (done by the caller, requesting size+4096) then align the
  * returned busaddr/hostptr up within that slack. v3d_mem_free needs only
  * ->handle to release the block (see v3d_mem_allocvec.c, and v3d_device.c
  * for the V3D_MEM_USE_MAILBOX build), so aligning busaddr/hostptr in place
  * here is safe -- it doesn't break the ability to free the allocation later.
- * Binning/render/tile-list CL buffers do NOT need this: the earlier library's
+ * Binning/render/tile-list CL buffers do NOT need this: rpiv3d.library's
  * own bcl pointer gets no alignment adjustment.
  */
 /*
@@ -109,11 +109,11 @@ int v3d_context_init(V3DContext* context, V3DDevice* device, v3d_u16 width, v3d_
        (LONG)context->zbuffer_bits,
        (ULONG)zbuffer_size, (ULONG)tile_state_size, (ULONG)tile_alloc_size, (LONG)tilesX, (LONG)tilesY));
 
-    /* +4096 on each: slack for align_mem_4096 below, matching the earlier library's
+    /* +4096 on each: slack for align_mem_4096 below, matching rpiv3d.library's
      * "size + 4096" allocations exactly.
      *
      * Every pool must be zeroed right after allocation, before alignment adjusts
-     * the start pointer -- matches the earlier library's own memset(bcl, 0, 4*4096).
+     * the start pointer -- matches rpiv3d.library's own memset(bcl, 0, 4*4096).
      * Memory that is not cleared can carry stale content across separate
      * program runs on this hardware. The default v3d_mem_alloc (AllocVec,
      * v3d_mem_allocvec.c) does the zeroing with MEMF_CLEAR, so no pool below
@@ -234,7 +234,7 @@ int v3d_context_init(V3DContext* context, V3DDevice* device, v3d_u16 width, v3d_
     /* No explicit memset here -- v3d_mem_alloc's own AllocVec call already
      * uses MEMF_CLEAR, so this memory arrives pre-zeroed. */
 
-    if (v3d_mem_alloc(device, &context->state_mem[0], V3D_INITIAL_CL_BUFFER_SIZE) < 0)
+    if (v3d_mem_alloc(device, &context->state_mem[0], V3D_INITIAL_STATE_BUFFER_SIZE) < 0)
     {
         E(("v3d_context_init: state_mem[0] alloc FAILED -- returning -7\n"));
         free_partial(device, context, 9);
@@ -244,7 +244,7 @@ int v3d_context_init(V3DContext* context, V3DDevice* device, v3d_u16 width, v3d_
     /* No explicit memset here -- v3d_mem_alloc's own AllocVec call already
      * uses MEMF_CLEAR, so this memory arrives pre-zeroed. */
 
-    if (v3d_mem_alloc(device, &context->state_mem[1], V3D_INITIAL_CL_BUFFER_SIZE) < 0)
+    if (v3d_mem_alloc(device, &context->state_mem[1], V3D_INITIAL_STATE_BUFFER_SIZE) < 0)
     {
         E(("v3d_context_init: state_mem[1] alloc FAILED -- returning -7\n"));
         free_partial(device, context, 10);
@@ -283,11 +283,11 @@ int v3d_context_init(V3DContext* context, V3DDevice* device, v3d_u16 width, v3d_
 
     context->state_buf[0].start = (v3d_u8*)context->state_mem[0].hostptr;
     context->state_buf[0].used = 0;
-    context->state_buf[0].capacity = V3D_INITIAL_CL_BUFFER_SIZE;
+    context->state_buf[0].capacity = V3D_INITIAL_STATE_BUFFER_SIZE;
     context->state_buf[0].overflowed = 0;
     context->state_buf[1].start = (v3d_u8*)context->state_mem[1].hostptr;
     context->state_buf[1].used = 0;
-    context->state_buf[1].capacity = V3D_INITIAL_CL_BUFFER_SIZE;
+    context->state_buf[1].capacity = V3D_INITIAL_STATE_BUFFER_SIZE;
     context->state_buf[1].overflowed = 0;
 
     context->current_buf = 0;
@@ -464,7 +464,11 @@ int v3d_backend_alloc_scratch_color(V3DDevice* device, V3DContext* context)
         return 0; /* already allocated by an earlier call on this context */
 
     stride = (v3d_u32)context->width * 4; /* RGBA8 */
-    size = stride * (v3d_u32)context->height;
+    /* Tile-aligned rows, like zbuffer_mem: V3D stores whole 64-row tile
+     * bands, so a row count that is not tile-aligned is short of what the
+     * store actually covers. v3d_frame_compute_pool_sizes aligns both axes
+     * and says so; the stride stays width*4 because the store is RASTER. */
+    size = stride * V3D_ALIGN_UP((v3d_u32)context->height, 64);
 
     /* +4096 slack for align_mem_4096, exactly matching v3d_context_init's
      * zbuffer_mem/tile_state_mem/tile_alloc_mem allocations above. */
@@ -491,18 +495,17 @@ int v3d_backend_alloc_scratch_color(V3DDevice* device, V3DContext* context)
 void v3d_context_flush_for_dma(V3DDevice* device, V3DContext* context)
 {
     struct ExecBase* const SysBase = device->sysbase;
-    ULONG len;
-    v3d_u8 slot = context->build_slot;
 
-    len = (ULONG)context->binning_buf[slot].used;
-    CachePreDMA(context->binning_buf[slot].start, &len, 0);
+    (void)context;
 
-    len = (ULONG)context->state_buf[slot].used;
-    CachePreDMA(context->state_buf[slot].start, &len, 0);
-
-    len = (ULONG)context->tile_list_buf[slot].used;
-    CachePreDMA(context->tile_list_buf[slot].start, &len, 0);
-
-    len = (ULONG)context->render_buf[slot].used;
-    CachePreDMA(context->render_buf[slot].start, &len, 0);
+    /* ONE clean of the whole data cache, not one call per CL buffer. On Emu68
+     * an exec cache call cleans the whole cache whatever range it is given --
+     * about 41 us each -- so four ranged calls cost four whole cleans and buy
+     * nothing over one. Data only: clearing the instruction cache would make
+     * Emu68 drop its translated code.
+     *
+     * The clean therefore also covers anything else the CPU wrote that the GPU
+     * is about to read, which is what lets a persistent attribute block carry
+     * no cache call of its own. */
+    CacheClearE(0, ~0UL, CACRF_ClearD);
 }

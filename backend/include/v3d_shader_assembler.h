@@ -39,7 +39,7 @@ typedef struct V3DAssembledShader {
 /*
  * Named slots into v3d_shader_variants[]. The 3 base shaders
  * (fragment/vertex/coordinate, textured; derived from the mnemonics in
- * an earlier library by the same author) come first.
+ * the author's earlier rpiv3d.library) come first.
  *
  * V3D_MAX_SHADER_VARIANTS IS A PRECISE COUNT, NOT HEADROOM -- the enum is
  * exactly full.
@@ -50,9 +50,11 @@ typedef struct V3DAssembledShader {
  *   3. nothing, for the allocation. gl_EnsureShaders sums the variants'
  *      real sizes and allocates exactly that, so the buffer grows with the
  *      new variant on its own. No literal total needs bumping.
- *   4. the parallel lists in gl_EnsureShaders (pointer declarations,
- *      shader_vex + OFFSET assignment, &v3d_shader_variants[] binding, and
- *      the byteswap64 upload loop).
+ *   4. g_shader_variant[] in draw.c, which maps a code slot to the variant
+ *      that fills it. It is sized by V3D_MAX_SHADER_VARIANTS, so a missing
+ *      entry leaves a zero there and slot 0's shader gets uploaded twice.
+ *      gl_EnsureShaders itself needs nothing: it loops over that table,
+ *      summing the real sizes to lay out and upload every slot.
  *   5. the v3d_assemble_one_shader call in v3d_assemble_builtin_shaders
  *      (v3d_assembler.c) that fills the entry -- without it the entry
  *      stays all-zero.
@@ -429,7 +431,15 @@ enum {
     V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_SMOOTH_ENVADD,
     V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_SMOOTH_ENVBLEND,
 
-    V3D_MAX_SHADER_VARIANTS = 95
+    /* The byte-order-swapping vertex/coordinate pair: the same two base
+     * shaders, each reversing its VPM inputs so a record can point at
+     * 68k-native vertex data with no CPU swap. Appended rather than
+     * reclaimed -- no slot is free -- so these two are the only indices
+     * above 94 and no existing offset literal moves. */
+    V3D_SHADER_VARIANT_VERTEX_BESWAP,
+    V3D_SHADER_VARIANT_COORDINATE_BESWAP,
+
+    V3D_MAX_SHADER_VARIANTS = 97
 };
 
 /*
@@ -447,7 +457,7 @@ extern V3DAssembledShader v3d_shader_variants[V3D_MAX_SHADER_VARIANTS];
  * Assembles the built-in shaders via the ported QPU assembler, into
  * v3d_shader_variants[]. Returns TRUE on success, FALSE if any shader
  * fails to assemble/pack/validate (details go to D()/kprintf, matching
- * the earlier library's own v3d_assemble() error reporting).
+ * rpiv3d.library's own v3d_assemble() error reporting).
  */
 int v3d_assemble_builtin_shaders(V3DDevice* device);
 
@@ -485,7 +495,7 @@ extern int         v3d_assemble_failed_index[V3D_ASSEMBLE_MAX_FAILURES];
  * Assemble one shader the driver does not carry, into the caller's own
  * V3DAssembledShader. shader_assembler_test uses this for the textured fragment
  * shader: it is the only shader with checked-in known-good machine code
- * (a demo header, copied from the earlier library, so it predates this assembler),
+ * (a demo header, copied from rpiv3d.library, so it predates this assembler),
  * but no selector reaches it, so its assembly text lives with the test.
  */
 int v3d_assemble_shader(V3DDevice* device, const char* name,

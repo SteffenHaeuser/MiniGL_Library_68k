@@ -3,7 +3,7 @@
  */
 
 /*
- * From an earlier library by the same author. Provides kprintf() for the
+ * From the author's earlier rpiv3d.library. Provides kprintf() for the
  * D()/E() macros in v3d_debug.h. Warp3D-free, generic AmigaOS debug-print
  * helper (RawDoFmt to the debug serial output).
  */

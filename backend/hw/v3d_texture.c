@@ -7,11 +7,11 @@
  * mip chain, the texture shader/sampler state records, and the renaming and
  * parking of texture memory that a binned draw may still name.
  * v3d_texture_alloc/v3d_texture_upload_rgba8 follow the texture setup of
- * an earlier library by the same author (v3d_mem_alloc with +256 slack,
+ * the author's earlier rpiv3d.library (v3d_mem_alloc with +256 slack,
  * V3D_ALIGN_UP to 256, v3d_store_tiled_image); the tiling-format choice is
- * MESA's, below, not the earlier library's "width > 128 -> XOR" rule.
+ * MESA's, below, not rpiv3d.library's "width > 128 -> XOR" rule.
  *
- * v3d_texture_convert_row is ported from the earlier library's
+ * v3d_texture_convert_row is ported from rpiv3d.library's
  * ConvertTexRow (W3D_* format constants swapped for this file's
  * backend-local V3D_SRCFMT_* -- backend/ must not depend on Warp3D
  * types, same reasoning v3d_texture.h's own comments give for not
@@ -458,7 +458,7 @@ void v3d_texture_free(V3DDevice* device, V3DTexture* tex)
  * bytes. That makes them the largest BSS consumer in the driver by a wide
  * margin; the next is unpackedInstructions at 22KB.
  *
- * AND NO FRAME TIME COST. The client applications are the heaviest rename
+ * AND NO FRAME TIME COST. Heretic II and Quake 2 are the heaviest rename
  * workloads there are -- the live renderers with the most per-frame
  * uploads -- so the deeper tail of tex_pool_alloc's linear scan is simply
  * never reached. The scan is O(pool depth) per rename and the pool fills to
@@ -889,7 +889,7 @@ void v3d_texture_emit_state(V3DDevice* device, V3DContext* context, V3DTexture* 
     UBYTE temp;
     UBYTE minFilterNearest, magFilterNearest;
 
-    /* Texture shader state (from an earlier library by the same author). */
+    /* Texture shader state (from the author's earlier rpiv3d.library). */
     /* Address is captured from the pointer the claim actually returns,
      * AFTER the claim -- not via CurrentBufferAddress() before it. If
      * THIS claim is what triggers state_buf to grow, the real data lands
@@ -966,7 +966,7 @@ void v3d_texture_emit_state(V3DDevice* device, V3DContext* context, V3DTexture* 
     swivel[3] = LE32(swivel[3]);
     swivel[4] = LE32(swivel[4]);
 
-    /* Sampler state (from an earlier library by the same author). filter/wrap
+    /* Sampler state (from the author's earlier rpiv3d.library). filter/wrap
      * taken from the V3DTexture object instead of hardcoded.
      *
      * A *_MIPMAP min filter keeps its within-level filter: the test must

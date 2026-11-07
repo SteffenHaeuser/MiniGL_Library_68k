@@ -41,7 +41,7 @@
  *
  * THE EMISSION ORDER IS PART OF THE CONTRACT, not an implementation detail: the
  * last glNormal3f a shape executes becomes the application's current normal, and
- * a client application's sea reads exactly that for GL_SPHERE_MAP texgen. Getting it wrong is
+ * glxsglut's sea reads exactly that for GL_SPHERE_MAP texgen. Getting it wrong is
  * invisible in every ordinary test. Those leftover normals are asserted against
  * reference-derived values on hardware by the GLUT fidelity-test demo -- add a
  * row there rather than deriving one by hand.
@@ -245,7 +245,7 @@ void GLUTSolidCube(GLdouble size)
  * A solid sphere, and it DELEGATES -- GLUTSolidSphere is a thin wrapper over
  * gluSphere in GLUT 3.7, and here too.
  *
- * A client application's sea reads whatever CURRENT NORMAL the sphere leaves and feeds it to
+ * glxsglut's sea reads whatever CURRENT NORMAL the sphere leaves and feeds it to
  * GL_SPHERE_MAP texgen, so a second tessellation here would diverge from
  * gl/src/glu.c's GLUSphere in exactly that value. One implementation cannot
  * disagree with itself.

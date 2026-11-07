@@ -654,7 +654,7 @@ void GLTexEnvi(GLcontext context, GLenum target, GLenum pname, GLint param)
 	 *
 	 * GL_TEXTURE_ENV_COLOR is refused here: it needs four floats, which this
 	 * signature cannot carry, and GLTexEnvfv takes it instead. Every glTexEnv*
-	 * call across the client applications passes GL_TEXTURE_ENV_MODE, so
+	 * call across glquake, quake2, ioq3 and h2 passes GL_TEXTURE_ENV_MODE, so
 	 * no game reaches that refusal.
 	 */
 	if (target != GL_TEXTURE_ENV)
@@ -750,7 +750,7 @@ void GLTexEnvi(GLcontext context, GLenum target, GLenum pname, GLint param)
  * which is base MiniGL's buffered order -- where this call flushed the geometry
  * itself. A program that calls this exactly once is therefore not caught; the
  * pattern this finds is the per-frame one both the multitexture demo and
- * a client application use. */
+ * glquake use. */
 int g_mgl_mtex_flush_pending = 0;
 
 void MGLDrawMultitexBuffer(GLcontext context, GLenum BSrc, GLenum BDst, GLenum TexEnv)
@@ -772,7 +772,7 @@ void MGLDrawMultitexBuffer(GLcontext context, GLenum BSrc, GLenum BDst, GLenum T
 	if (g_mgl_mtex_flush_pending && !said)
 	{
 		said = 1;
-		E(("MGLDrawMultitexBuffer: called again with no multitextured draw in "
+		D(("MGLDrawMultitexBuffer: called again with no multitextured draw in "
 		   "between. Base MiniGL flushed a buffered draw HERE; this driver "
 		   "cannot, because the geometry already went out at glEnd. Call it "
 		   "BEFORE the glBegin/glEnd pair it should affect. Said once per run.\n"));
@@ -782,7 +782,7 @@ void MGLDrawMultitexBuffer(GLcontext context, GLenum BSrc, GLenum BDst, GLenum T
 	/* The texture object's texenv_mode is deliberately NOT written. draw.c reads
 	 * context->TexEnv[1] for the unit's combine mode and does not read the
 	 * object's field, so the write would be dead -- and that field's per-object
-	 * permanence is what produces a client application's white-texture failure (its surface
+	 * permanence is what produces glquake's white-texture failure (its surface
 	 * path's own comment), so writing it keeps that failure one `if` away. */
 	context->TexEnv[1] = TexEnv;
 
@@ -1996,9 +1996,10 @@ void GLCopyTexImage2D(GLcontext context, GLenum target, GLint level,
  * headers passes 0x2402 -- same distinction as GL_TEXTURE0_ARB in gl.h.
  *
  * THE DEFAULT IS GL_EYE_LINEAR, GL's own (context.c). Every texgen caller in the
- * six trees sets its mode in the same breath as the enable: a client application does it
- * at its model-draw sites, all six of a client application's scenes that use texgen call
- * glTexGeni (29 calls), and so does every gears demo. The client applications use no texgen at all. The bare glEnable sites in glxsglut scene05
+ * six trees sets its mode in the same breath as the enable: Heretic II does it
+ * at its model-draw sites, all six of glxsglut's scenes that use texgen call
+ * glTexGeni (29 calls), and so does every gears demo. glquake, Quake 2 and
+ * ioq3 use no texgen at all. The bare glEnable sites in glxsglut scene05
  * inherit that scene's OWN earlier GL_SPHERE_MAP, which is sticky state, not
  * this default. GL_EYE_LINEAR is itself a generated mode, so
  * the default does not take draw.c's CPU texgen path out of play.

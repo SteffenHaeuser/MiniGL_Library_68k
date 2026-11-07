@@ -44,8 +44,11 @@ export PATH := $(PREFIX)/bin:$(PATH)
 # Flags exactly as build_lib_gcc_nolog.sh sets them. -fno-strict-aliasing is
 # REQUIRED (strict aliasing deletes v3d_commands.c's swivel-pattern writes);
 # -fno-builtin-cos/-sin stops GCC fusing cos+sin into a cexp() nothing provides.
+# -DMGLV3D_NO_FRAME_CENSUS compiles out draw.c's four per-draw
+# g_mglv3d_frame_prim_* counters: only a program linking gl/src directly can
+# read them.
 OPT       ?= -O2
-OPTCFLAGS := -fno-strict-aliasing -fno-builtin-cos -fno-builtin-sin -finline-functions -DMGLV3D_NO_LOGGING
+OPTCFLAGS := -fno-strict-aliasing -fno-builtin-cos -fno-builtin-sin -finline-functions -DMGLV3D_NO_LOGGING -DMGLV3D_NO_FRAME_CENSUS
 
 # The script stamps its build number into others.c's GL_RENDERER string.
 # Unset here, so a plain build reports b0; set it to the reference build's

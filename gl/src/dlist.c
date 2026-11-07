@@ -42,7 +42,7 @@
  *   - Only glBegin/glEnd blocks are recorded. Other GL calls between glNewList and
  *     glEndList EXECUTE IMMEDIATELY and are not replayed. Real GL records most of
  *     them. This is the honest limit of a vertex-batch design and it is what
- *     both of a client application's lists need: each contains exactly one glBegin block
+ *     both of glxsglut's lists need: each contains exactly one glBegin block
  *     and nothing else.
  *     A list whose effect depends on, say, a glBindTexture inside it will not
  *     reproduce that on replay.
@@ -96,6 +96,7 @@ typedef struct
     GLuint      nnorms;
     GLuint     *elems;          /* non-NULL only for an ArrayElement batch */
     GLboolean   colour_agnostic;/* every captured colour identical -> re-latch */
+    GLboolean   realw;          /* context->VBRealW at capture */
 } dl_batch;
 
 typedef struct
@@ -356,6 +357,10 @@ GLboolean dl_CaptureBatch(GLcontext context)
     memcpy(b->norms, context->NormalBuffer, (size_t)nn * sizeof(MGLNormal));
     b->nverts = nv;
     b->nnorms = nn;
+    /* The replay bypasses GLBegin, so the block's own real-w answer has to
+     * travel with it -- otherwise a draw reads whatever the last immediate-mode
+     * block left in context->VBRealW. */
+    b->realw = context->VBRealW;
 
     if (context->UsedArrayElement)
     {
@@ -417,6 +422,7 @@ static void dl_ReplayBatch(GLcontext context, dl_batch *b)
     GLenum     save_pr  = context->CurrentPrimitive;
     DrawFn     save_dr  = context->CurrentDraw;
     GLboolean  save_uae = context->UsedArrayElement;
+    GLboolean  save_rw  = context->VBRealW;
 
     if (b->nverts == 0)
         return;
@@ -444,6 +450,7 @@ static void dl_ReplayBatch(GLcontext context, dl_batch *b)
     context->NormalBufferPointer = (b->nnorms > 0) ? (b->nnorms - 1) : 0;
     context->VertexBufferSize    = b->nverts;
     context->CurrentPrimitive    = b->primitive;
+    context->VBRealW             = b->realw;
 
     /*
      * GLEnd's remaining responsibilities, in its order. The empty-block early-out is
@@ -495,6 +502,7 @@ static void dl_ReplayBatch(GLcontext context, dl_batch *b)
     context->CurrentPrimitive    = save_pr;
     context->CurrentDraw         = save_dr;
     context->UsedArrayElement    = save_uae;
+    context->VBRealW             = save_rw;
 }
 
 void GLCallList(GLcontext context, GLuint list)

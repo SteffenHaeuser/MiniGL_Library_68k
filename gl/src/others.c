@@ -148,7 +148,7 @@ void GLDrawBuffer(GLcontext context, GLenum mode)
 		 * A BACK name is judged against what the application REQUESTED, not
 		 * against what it got. mglChooseNumberOfBuffers accepts a request for 2
 		 * or 3 and silently delivers 1 (context.c), so a program that asked for
-		 * double buffering is entitled to name the second buffer -- a client application asks for 2
+		 * double buffering is entitled to name the second buffer -- H2 asks for 2
 		 * in its context setup, then draws to GL_BACK and asserts glGetError() ==
 		 * GL_NO_ERROR, which refusing it turned into a blank screen. A program
 		 * that never asked still gets GL 1.1's GL_INVALID_OPERATION.
@@ -828,7 +828,7 @@ const GLubyte * GLGetString(GLcontext context, GLenum name)
 	{
 		case GL_RENDERER:
 			/* The build number is part of the renderer string on purpose:
-			 * the client applications print GL_RENDERER at init, so every
+			 * glquake, Quake 2 and ioq3 print GL_RENDERER at init, so every
 			 * build names itself in the game console and matches the
 			 * minigl_bNNN.library it was handed out as. build_lib_gcc_nolog.sh
 			 * bumps MGLV3D_BUILD_NUMBER per build; nothing parses past the
@@ -851,7 +851,7 @@ const GLubyte * GLGetString(GLcontext context, GLenum name)
 			 * is a palette changed after a texture is resident -- the index
 			 * image is not retained, so nothing re-expands -- and
 			 * glColorSubTableEXT / glGetColorTableEXT / GL_TEXTURE_INDEX_SIZE_EXT,
-			 * which do not exist here. Both names are listed because a client application
+			 * which do not exist here. Both names are listed because Quake2
 			 * wants both before it will use the shared path.
 			 *
 			 * NOTE the MGL_ prefixes on two entries are deliberate and must
@@ -865,7 +865,8 @@ const GLubyte * GLGetString(GLcontext context, GLenum name)
 		 * NULL gets a valid pointer and goes on to compare or print something
 		 * meaningless, with no error flagged to find it by.
 		 *
-		 * Checked before changing it: every glGetString call across the client applications passes one of the four names above, so nothing in
+		 * Checked before changing it: every glGetString call across glquake,
+		 * quake2, ioq3 and h2 passes one of the four names above, so nothing in
 		 * the games can reach this arm.
 		 */
 		default:

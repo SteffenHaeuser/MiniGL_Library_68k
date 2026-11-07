@@ -565,7 +565,8 @@ struct GLUquadricObj_t
  *
  * GLU has a clamp of its own, to CACHE_SIZE-1 = 239 (quad.c:170, 447, 716-717),
  * and it CANNOT simply be copied: 239 is sized for GLU's own sin/cos caches and
- * 2*(239+1) = 480 does not fit a 256-entry buffer. Clamping rather than failing is
+ * 2*(239+1) = 480 fits the 1024-entry default but not a smaller one a caller
+ * may have chosen, so the bound stays derived. Clamping rather than failing is
  * GLU's behaviour though -- it accepts an over-large request in silence and draws
  * a coarser figure, which is better than the silent geometry loss plus a
  * GL_OUT_OF_MEMORY that no caller reads.
@@ -575,7 +576,7 @@ struct GLUquadricObj_t
 GLint glu_MaxSlices(void)
 {
     GLuint n = (mini_CurrentContext != NULL)
-                 ? mini_CurrentContext->VertexBufferSize : 256;
+                 ? mini_CurrentContext->VertexBufferSize : 1024;
     GLint  m = (GLint)((n - 1u) / 2u) - 1;   /* -1: the normal buffer, see above */
     return (m < 3) ? 3 : m;
 }
@@ -1030,7 +1031,7 @@ void GLUCylinder(GLUquadricObj *q, GLdouble base, GLdouble top,
      * simply returns, which is the same visible behaviour minus the report.
      *
      * The dropped height clause is deliberate and load-bearing: a negative height
-     * is an extension past GLU because a client application scene06 drives glutSolidCone's
+     * is an extension past GLU because glxsglut scene06 drives glutSolidCone's
      * height from a timer that starts below zero. glu_TessCone handles it.
      */
     if (slices < 2 || stacks < 1 || base < 0.0 || top < 0.0)
@@ -1213,9 +1214,9 @@ void GLUSphere(GLUquadricObj *q, GLdouble radius, GLint slices, GLint stacks)
      * right, and only the first is about the picture:
      *
      *  - BLOCK LENGTH. 2*(slices+1) vertices per strip, where one block for the
-     *    whole sphere is 4*slices*stacks and overflows the default 256-entry
-     *    vertex buffer: 10x10 alone loses a third of the surface with nothing but
-     *    a GL_OUT_OF_MEMORY to show for it.
+     *    whole sphere is 4*slices*stacks. A 16x16 sphere is 1024 vertices and
+     *    fills the default exactly; anything larger loses surface with nothing
+     *    but a GL_OUT_OF_MEMORY to show for it.
      *
      *  - AXES. GLU builds a point as x = sin(lon)sin(lat), y = cos(lon)sin(lat),
      *    z = cos(lat) (quad.c, the sinCache2a/cosCache2a terms). Using cos for x

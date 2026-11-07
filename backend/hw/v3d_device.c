@@ -3,8 +3,8 @@
  */
 
 /*
- * Migrated from an earlier library by the same author (mailbox/init/mem-alloc
- * layer). These functions use none of the earlier library's Library/W3D_Driver
+ * Migrated from the author's earlier rpiv3d.library (mailbox/init/mem-alloc
+ * layer). These functions use none of rpiv3d.library's Library/W3D_Driver
  * fields, only sysbase/dosbase/BytesAllocated/deviceInfo -- so its device
  * pointer becomes V3DDevice* throughout (see v3d_device.h for why).
  * SysBase and DOSBase are declared as locals from
@@ -435,6 +435,40 @@ int v3d_init(V3DDevice* device)
                         D(("v3d_init: L2 Cache state: %08lx\n", LE32(V3D_L2CACTL)));
 
                         /* Enable performance counters */
+#ifdef MGLV3D_PERFCOUNTERS
+                        /* AN EXPLICIT EVENT MAP, not the 16..29 run. That run
+                         * misses the three events that say where GPU time
+                         * actually goes -- 13 QPU idle, 14 vertex/coord active,
+                         * 15 fragment active -- and 32, the CORE cycle count
+                         * every other number needs as its denominator.
+                         *
+                         * Numbers are Mesa's V3D 4.2 table, the #else branch of
+                         * v3d_performance_counters.h. The >= 71 branch numbers
+                         * DIFFERENT events: there CLE bin/render are 2 and 3,
+                         * here they are 28 and 29. Reading the wrong branch
+                         * gives a plausible set of wrong counters. */
+                        {
+                            static const UBYTE pc_event[16] = {
+                                32, 16, 13, 14, 15, 33, 34, 17,
+                                18, 19, 26, 27, 28, 29, 20, 21
+                            };
+                            ULONG pc_w, pc_j, pc_word;
+
+                            /* Four events to a word, 7 bits each. */
+                            for (pc_w = 0; pc_w < 4; ++pc_w) {
+                                pc_word = 0;
+                                for (pc_j = 0; pc_j < 4; ++pc_j) {
+                                    pc_word |= ((ULONG)pc_event[pc_w * 4 + pc_j] & 0x7FUL)
+                                               << (pc_j * 8);
+                                }
+                                V3D_V4_PCTR_SRC(pc_w) = LE32(pc_word);
+                            }
+                        }
+                        /* Clear, overflow, enable -- in that order. */
+                        V3D_V4_PCTR_CLR      = LE32(0xFFFFUL);
+                        V3D_V4_PCTR_OVERFLOW = LE32(0xFFFFUL);
+                        V3D_V4_PCTR_EN       = LE32(0xFFFFUL);
+#else
                         {
                             ULONG pc_i;
                             for (pc_i = 0; pc_i <= 29-16; ++pc_i) {
@@ -443,6 +477,7 @@ int v3d_init(V3DDevice* device)
                         }
                         V3D_PCTRE = V3D_PCTRC = LE32((1U<<(30-16)) - 1); /* Clear and enable */
                         V3D_PCTRE = LE32(LE32(V3D_PCTRE) | 0x80000000); /* Undocumented: MSB means enable */
+#endif
 
                         ret = 0;
                     } else {

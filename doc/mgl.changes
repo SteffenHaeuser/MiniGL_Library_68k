@@ -1,0 +1,1489 @@
+TABLE OF CONTENTS
+
+mgl.lib/--changelog--
+
+mgl.lib/--changelog--
+
+	The revision history of the AutoDoc mgl.doc, split out of that file on 3
+	October 2026, when it had grown to two thirds of the length of everything
+	else in that document's --info-- entry. Read mgl.doc for what the library
+	DOES; this file is only what changed and when.
+
+	THERE IS NO $VER LINE HERE, deliberately. The newest revision title below
+	is the number, and mgl.doc's own $VER carries the same one -- a second
+	copy of it would be the one that goes stale. The two advance together.
+
+	ONE REVISION PER DAY. Every change made on the same date goes into that
+	date's single entry, appended as a new paragraph under it, rather than
+	creating a new revision number per change. The number advances on the first
+	change of a new day and not again until the day after. It only ever goes
+	FORWARD: a number already committed is never reused, even to tidy up, because
+	the same number would then describe two different documents -- which is why
+	2 October's four entries were merged into 1.13, the highest it had reached,
+	instead of back into 1.10.
+
+	1.21 (20261019) - MGL_ARRAY_TRANSFORMATIONS, one revision for the day.
+
+	                  DISABLING MGL_ARRAY_TRANSFORMATIONS SELECTS A DIRECT-RECORD ARRAY PATH. A locked
+	                  GL_TRIANGLES draw through glDrawElements then describes every attribute with its
+	                  own shader-state attribute record -- position, texture coordinate and colour each
+	                  separately -- rather than the fused (s,t,r,g)+(b,a) pair the gather path uses. The
+	                  setting is the application's promise that its arrays are hardware-ready: positions
+	                  and texture coordinates as little-endian floats, because V3D reads little-endian
+	                  and an attribute record carries no byte-order field, and colours as four unsigned
+	                  bytes in RGBA order, which the hardware cannot swizzle.
+
+	                  THE PATH IS DECLINED SILENTLY, PER DRAW, for every shape it cannot describe: lit,
+	                  multitextured, clip-space and real-w draws; an active texture matrix; GL_REPLACE
+	                  and GL_DECAL, which need a constant primary colour no array holds; a position that
+	                  is not three floats; GL_INT or volatile arrays; a colour that is not
+	                  MGL_UBYTE_RGBA; and a shape carrying neither texture coordinates nor a colour.
+	                  Those draws render through the gather path, which stays the default and is
+	                  unchanged.
+
+	                  glLockArrays NO LONGER FLAGS GL_INVALID_OPERATION WHILE THE SETTING IS DISABLED.
+	                  The direct-record path needs the lock rather than excluding it: the records read
+	                  the application's own arrays, so the lock is what promises their contents stay put
+	                  while the frame renders.
+
+	                  THE COLOUR RECORD READS THE APPLICATION'S ARRAY DIRECTLY, as four unsigned bytes
+	                  normalized by the hardware, and so now do the position and texture coordinate
+	                  records. Nothing is copied and nothing is gathered: a served draw reads the
+	                  application's own arrays and no more. They must therefore hold still until the
+	                  frame has finished, which is what the lock is for and is a stronger requirement
+	                  than the gather path's, where every attribute was read into the driver's own
+	                  buffer before the draw call returned.
+
+	                  EVERY READER HONOURS THE SETTING, NOT JUST THE RECORDS. Disabling
+	                  MGL_ARRAY_TRANSFORMATIONS states that the arrays are little-endian; the hardware
+	                  reads them that way, and so does the gather when a draw's shape leaves it no
+	                  choice -- an active texture matrix, GL_REPLACE or GL_DECAL, lighting, multitexture.
+	                  Such a draw is served from the same arrays and renders identically to one the
+	                  records take, which is what lets an application disable the setting once and draw
+	                  whatever it likes. Byte colours are read directly either way, a byte having no
+	                  byte order.
+
+	                  A SMOOTH DRAW WITH GL_COLOR_ARRAY DISABLED IS SERVED, NOT DECLINED. GL gives
+	                  every such vertex the current colour, which no array holds, so the colour record
+	                  reads one constant at stride 0 -- four bytes, the same record the colour-array
+	                  case uses, differing only in that stride. Nothing is gathered and nothing is
+	                  packed.
+
+	                  A DRAW THE RECORDS DECLINE COSTS MORE THAN IT USED TO. The specialised gather
+	                  loops have no little-endian form, so with the setting disabled they stand aside
+	                  for the general one. A draw the records SERVE is not gathered at all, so this is
+	                  paid only where the work was unavoidable.
+
+	                  A SERVED DRAW ACCEPTS A LOCK OF ANY WIDTH, up to the 65536 the prim list's
+	                  16-bit indices allow. The old limit was MGL_MAXVERTS, and it bounded the GATHER
+	                  to the vertex buffer: a wider lock was carved into runs and gathered a span at a
+	                  time. A served draw gathers nothing and has nothing to stay inside, so the whole
+	                  lock goes out as one primitive list.
+
+	                  This matters to an application that was cutting its own windows to keep each
+	                  lock under that limit. It can lock a whole geometry once instead, and stop
+	                  scanning its index list for each window's vertex range -- which on one caller
+	                  was 91,000 triangles a frame and about 4 ms.
+
+	1.20 (20261012) - 4 AREAS, one revision for the day.
+
+	                  mglEnableSync WORKS, AND IS OFF BY DEFAULT. Enabled, mglSwitchDisplay waits
+	                  until the display beam has left the viewport before it returns, so a buffer
+	                  just brought on screen is finished with before anything draws into the other
+	                  one; disabled, nothing waits. That is WaitBOVP after the present, which is
+	                  where and what the original MiniGL had. The wait is taken with no bitmap lock
+	                  held, because a graphics.library call made while the display is locked blocks
+	                  every other display user.
+
+	                  IT IS FULLSCREEN ONLY and INDEPENDENT OF THE BUFFER COUNT. A window is
+	                  presented with a blit and has no viewport to wait on. Otherwise the setting
+	                  is an extra wait on top of whatever buffering is in use, not a choice between
+	                  presenting one way or another, so every combination of the two is available.
+
+	                  FULLSCREEN DOUBLE BUFFERING RENDERS AND READS THE RIGHT BUFFER. The colour
+	                  load now comes from the buffer on display while the store still targets the
+	                  back one: vmembase names the back buffer, which holds the frame before last,
+	                  so a frame that did not clear colour composited over stale content and
+	                  glReadPixels read it. The flip points vmembase at the new back buffer from a
+	                  pair read once at open, rather than a lock per flip, and each
+	                  buffer is displayed once before that pair is read, because a buffer allocated
+	                  with no flags has no video address until it has been shown.
+
+	                  FULLSCREEN DOUBLE BUFFERING IS COMPILED IN. A buffer count of 2 or more asked
+	                  for with mglChooseNumberOfBuffers is now honoured in fullscreen, where it was
+	                  accepted and downgraded unless the library was built with a flag. It caps the
+	                  frame rate at the display refresh, and a frame whose own work exceeds one
+	                  refresh period takes two of them, so every game that asks for 2 or 3 buffers
+	                  runs at the refresh. Windowed mode and bitmap contexts are unaffected and stay
+	                  single-buffered. The GLUT layer still downgrades GLUT_DOUBLE, now because
+	                  glutSwapBuffers is a single-buffer frame submit rather than because the driver
+	                  cannot do it.
+
+	1.19 (20261010) - 4 AREAS, one revision for the day.
+
+	                  THE FOUR LOCK ENTRIES DESCRIBE A LOCK AN APPLICATION CAN HOLD.
+	                  MGLLockBack takes a cybergraphics.library bitmap lock on the buffer
+	                  being rendered into and keeps it until MGLUnlockDisplay, which releases
+	                  it. MGLLockDisplay stays a flag that nothing in the driver reads, and
+	                  MGL_LOCK_AUTOMATIC must not be combined with MGLLockBack: glEnd would
+	                  drop the lock. The lock rendering itself needs is taken where the frame
+	                  is submitted and released by the frame submission task, and no entry
+	                  point of the four touches it.
+
+	                  --info-- NAMES WHAT IS UNSAFE WHILE A CONTEXT IS OPEN. Every other
+	                  display user -- Intuition's pointer, console.device -- waits on the
+	                  bitmap lock, so Intuition calls and console output between MGLLockBack
+	                  and MGLUnlockDisplay block the display until it unlocks. The driver's
+	                  own lock never waits on the application: it is released as soon as the
+	                  render it covers completes.
+
+	                  glFinish IS A CERTAINTY, NOT A RESCUE. Its NOTES claimed a program
+	                  handing its fullscreen display to another hangs without the call,
+	                  which held while the pipelined render kept the lock between frames.
+	                  The lock is released as soon as the render it covers completes, so
+	                  the call reports that the GPU is done and nothing more.
+
+	                  THE RENDER LOCK IS TAKEN ON THE CALLING TASK, not by the frame
+	                  submission task. A lock held by another task blocks the application's own
+	                  library calls for as long as it is held -- a screen-RastPort overlay, an
+	                  Intuition call, a console write -- so the lock is taken where the frame is
+	                  submitted and the submission task only releases it, as soon as the render
+	                  it covers completes. An application that keeps rendering releases it
+	                  itself at its next GL call; one that goes quiet has it released on a
+	                  timer within a few milliseconds. No return path can strand it.
+
+	1.18 (20261008) - 2 AREAS, one revision for the day.
+
+	                  THE DEFAULT VertexBufferSize IS 1024, not 256. chunk_cap is
+	                  min(VertexBufferSize, MGL_MAXVERTS), so a 256-entry buffer halved every
+	                  unlocked chunk, and 1024 is where a larger one stops helping: 733 us per
+	                  draw at 256, 684 at 1024, 647 at 4096, the last inside variance. Every
+	                  game sets its own, so this reaches only a caller that never calls
+	                  mglChooseVertexBufferSize. It also enlarges a display list's capacity,
+	                  where overflow is silent.
+
+	                  glu_MaxSlices follows the default to 510, and its documented bound was
+	                  already wrong by one in both entries that quote it: the code computes
+	                  (VertexBufferSize - 1)/2 - 1, the extra one being the normal buffer, so
+	                  the figures are 126 and 32766 where 127 and 32767 were written. Two
+	                  justifications in glu.c went with it -- 480 vertices now fit, and a
+	                  sphere overflows the default at 16x16 rather than 10x10.
+
+	1.17 (20261007) - 3 AREAS, one revision for the day.
+
+	                  THE TOKEN CLAIM FOR STENCIL AND USER CLIP PLANES. The --info--
+	                  summary of what is not here, and mglChooseZBufferDepth's NOTES,
+	                  now say what glEnable, glDisable and glIsEnabled say: only the
+	                  FUNCTIONS are absent. GL_STENCIL_TEST and the six GL_CLIP_PLANEn
+	                  are token values in mgl/gl.h, each with its real OpenGL value, so
+	                  glEnable refuses them with GL_INVALID_ENUM and glIsEnabled
+	                  answers GL_FALSE without an error.
+
+	                  glLogicOp IS NAMED in the list of what is not here. It is a GL
+	                  1.1 entry point with no declaration, no dispatch slot and no entry,
+	                  and only its capability tokens were accounted for anywhere --
+	                  GL_COLOR_LOGIC_OP and GL_INDEX_LOGIC_OP, which glEnable refuses.
+
+	                  EIGHTEEN MORE GL 1.1 ENTRY POINTS ARE NAMED in that list, in the same
+	                  state glLogicOp was: absent from the driver and from the list both.
+	                  Colour-index framebuffer state, stipple, the attribute stacks, the 1D
+	                  texture calls and every glGetTex* query get a bullet each; glClearAccum,
+	                  glClearStencil and glGetClipPlane join the accumulation-and-stencil
+	                  bullet, whose glStencil* wildcard never reached glClearStencil and whose
+	                  glClipPlane never reached glGetClipPlane.
+
+	1.16 (20261005) - 26 AREAS, one revision for the day.
+
+	                  THE REFERENCE-DIVERGENCE ROWS, eight of queue 3's nine. gluLookAt's
+	                  VEC_NORM leaves a zero-length vector alone instead of dividing by its
+	                  length, which is what the GLU reference's own normalize() does -- the
+	                  matrix is still singular and still multiplied in, but it is finite
+	                  rather than made of infinities. gluPerspective takes the reference's
+	                  three silent early returns, on a zero aspect, an equal near and far, or
+	                  a zero sine of the half-angle, and raises no GL error for any of them.
+
+	                  glFrustum's three reciprocals MOVED BELOW ITS GUARDS. They sat in the
+	                  declarations, so a call already rejected with GL_INVALID_VALUE divided
+	                  by zero on the way out. gluPerspective keeps a degenerate aspect from
+	                  reaching it at all now, but glFrustum is a published entry point and
+	                  all three Quake-family ports call it directly, through their own
+	                  MYgluPerspective.
+
+	                  glutSolidCone DRAWS NOTHING for stacks below 1, which is what GLUT 3.7,
+	                  GLU and freeglut all do -- GLUT's own glutSolidCone is a bare
+	                  gluCylinder call and gluCylinder rejects stacks below 1. The return has
+	                  to come before the base disc: this function emits the disc itself and
+	                  only then calls gluCylinder, so returning later would leave a lone fan,
+	                  a partial figure no reference draws, and the disc's normal current. The
+	                  queue row asked for stacks to be FLOORED to 1 instead, matching
+	                  siblings that do not exist -- no sibling floors stacks -- and that would
+	                  have drawn a whole cone no reference draws.
+
+	                  glutGameModeString reports a string in which NOTHING was recognised,
+	                  once per run. Not trailing text: "640x480junk" still selects 640x480,
+	                  so flagging it would warn about a string that works, where GLUT instead
+	                  rejects the whole word.
+
+	                  glTexImage2D ACCEPTS THE COMPONENT COUNTS 1 AND 2, luminance and
+	                  luminance-alpha, as it already accepted 3 and 4. The reason they were
+	                  refused is gone: the old positional enum gave GL_ALPHA the value 1, and
+	                  the tokens have carried their real GL values since 1 October, so
+	                  GL_ALPHA is 0x1906 and nothing gl.h defines as 1 or 2 is a pixel format.
+	                  Two things worth recording. This switch sees the pixel-data FORMAT,
+	                  where GL 1.1 allows no numeric spelling at all, so all four numeric
+	                  cases are an extension rather than conformance. And base MiniGL's
+	                  literal 1 meant GL_ALPHA under that enum, so 1 mapping to luminance is a
+	                  deliberate divergence from it, GL's meaning winning over the fork's.
+	                  tex_PaletteBaseFormat gets 1 and 2 as well, and there the argument
+	                  really is an internalformat, which is where GL does allow them.
+
+	                  glTexSubImage2D GETS THE RGBA8 FAST PATH glTexImage2D already had, so an
+	                  RGBA8 upload into an alpha-keeping texture with a trivial unpack state
+	                  is handed to the backend and copied not at all. The guard needs all
+	                  THREE of its terms: !no_alpha is what keeps an RGBA8 source bound for an
+	                  RGB internalformat on the converting path, its alpha having to be forced
+	                  to 255, which cannot be done in the caller's own buffer. A negative
+	                  width or height is now rejected with GL_INVALID_VALUE, which this
+	                  function never did -- the scratch allocation failing was the only thing
+	                  incidentally catching a mixed-sign box, and the fast path does not
+	                  allocate. Quake 2, Heretic II and ioq3 all take the new path; glquake
+	                  stays on the converting one, its lightmaps being ARGB4.
+
+	                  glBegin's BAD-MODE ARM CLEARS CurrentDraw, so the matching glEnd
+	                  discards the block as the AutoDoc already claimed it did. Without the
+	                  store the block is drawn with the PREVIOUS block's function, which is
+	                  why a first-ever bad block always looked correct: the field starts NULL
+	                  from MEMF_CLEAR.
+
+	                  glInterleavedArrays ACCEPTS GL_V2F AND GL_C4UB_V2F, eight of GL 1.1's
+	                  fourteen formats now. C4UB_V2F puts four colour bytes first and the two
+	                  position floats at offset 4, for a packed stride of 12. They reach the
+	                  generic gather, which honours a vertexsize of 2; the fast decode loops
+	                  take 3 only, so a 2-component array simply does not use them.
+
+	                  HARDWARE-VERIFIED 15/15 plus four pictures, by
+	                  demos/milestone_l87_reference_divergence. The cells settle everything
+	                  the API can answer; three rows come down to "was anything drawn", which
+	                  no API call reports, so the demo draws those beside a reference marker
+	                  and the picture is the evidence rather than a pixel read-back. Its
+	                  sharpest band is GL_C4UB_V2F: the array says orange while the current
+	                  colour says blue, so a wrong offset shows as the wrong colour, the wrong
+	                  place, or both, and cannot pass by accident.
+
+	                  ROW 42 IS DELIBERATELY NOT DONE. It would re-tag loaded matrices, and
+	                  the queue called that free on the grounds that m_DoInvert ignores the
+	                  flags -- but m_Mult reads them through m_CombineMatrices, which feeds
+	                  CombinedMatrix into the vertex-shader uniform. Re-tagging moves every
+	                  game's world matrix from m_MatMultGeneral to m_MatMultAPerspB0001, a
+	                  routine correct only for an exact glFrustum projection. That is a
+	                  rendering change in all four games and wants its own build and its own
+	                  hardware pass, not a place in a batch of eight.
+
+	                  NO CONSOLE STDIO IN THE LIBRARY ANY MORE. Sixty printf call sites in
+	                  gl/src became E() or D(), and minigl.library's freestanding runtime no
+	                  longer defines printf, fprintf, puts, putchar or vsprintf at all.
+
+	                  The surface was wrong in two ways at once rather than one. It wrote to
+	                  the CALLING PROCESS's console, which a resident shared library has no
+	                  business doing unbidden and which a fullscreen game covers anyway; and
+	                  it discarded its arguments, so all 48 shipping sites printed their
+	                  format string with a literal %s or %ld -- including three of glut.c's
+	                  carefully worded once-per-run notices. The sites were there because
+	                  these sources were application code before they were a library, which
+	                  runtime_shim.c's own opening comment says.
+
+	                  E() where the call FAILED to do what it was asked -- nothing happened,
+	                  or a resource could not be obtained, 36 sites. D() where it proceeded
+	                  and something was adjusted, ignored, or is a pure debug dump, 24 sites.
+	                  Where a message carried its own Error: or Warning: prefix that prefix
+	                  decided it, the author having classified it already. E() is kprintf,
+	                  which formats properly through RawDoFmt; D() compiles to nothing unless
+	                  DEBUG.
+
+	                  THE LINK IS THE PROOF, not a grep: the library is -nostdlib, so a
+	                  surviving reference would be an undefined symbol. It links, and nm on
+	                  the archive finds none of the five while still finding _fopen, _free,
+	                  _kprintf and _malloc -- the control that makes that zero mean something.
+	                  The library lost 1988 bytes. hclip.c needed no conversion: its four
+	                  sites call mykprintf, which gl.h has always defined as kprintf.
+
+	                  ONE CONSEQUENCE TO KNOW. A static build's diagnostics now go to the
+	                  serial debug port where they went to the Shell. If that ever matters,
+	                  the answer is a per-consumer mglv3d_log(), not a printf stub -- the note
+	                  is in runtime_shim.c itself.
+
+	                  THE WRITE MASKS APPLY TO glClear, and two entries said the
+	                  opposite. GLClear drops the bit of a buffer masked off entirely,
+	                  and draws a partially masked colour clear as a quad so that it
+	                  picks up the real per-draw mask. glClear's own NOTES has said so
+	                  since the behaviour changed on 28 September; glColorMask and
+	                  glDepthMask still described the tile clear writing every channel
+	                  whatever the mask says, so the document contradicted itself for a
+	                  week. All three now agree. The behaviour change is not in 1.02,
+	                  that day's revision, and a committed number is never reopened, so
+	                  it is recorded here.
+
+	                  mgl.doc's NOTES STATE CURRENT BEHAVIOUR ONLY. Thirty-six passages
+	                  across twenty-seven entries described a fix or an update instead
+	                  of a constraint: a dated boundary, a defect named and declared
+	                  fixed, a capability announced as newly answered, a measurement of
+	                  behaviour that no longer exists. Git holds that and the commits
+	                  name it. Counterfactual rationale stays, because a check
+	                  explained by what goes wrong without it is a reason to keep the
+	                  check rather than a record of its arrival.
+
+	                  ONE OF THOSE PASSAGES WAS LOAD-BEARING. glIsEnabled listed the
+	                  unimplemented capabilities as 36 names and then called them 37, a
+	                  discrepancy nothing explained except a sentence saying the list
+	                  had been 37 until GL_COLOR_MATERIAL became real. The list is 36,
+	                  every one of them defined in <mgl/gl.h>, and the count is stated
+	                  once.
+
+	                  A NULL POINTER PASSED TO AN IMMEDIATE-MODE VECTOR CALL IS NOW
+	                  IGNORED rather than dereferenced. Thirteen entry points check it:
+	                  glVertex2fv, glVertex3fv, glVertex4fv, glColor3fv, glColor4fv,
+	                  glColor3ubv, glColor4ubv, glTexCoord2fv, glTexCoord4fv,
+	                  glMultiTexCoord2fvARB, glEdgeFlagv, glIndexiv and glNormal3fv.
+	                  The call returns having stored nothing, so the current vertex,
+	                  colour, texture coordinate or normal keeps the value it had.
+
+	                  GL leaves a NULL pointer here undefined and the AutoDoc said so
+	                  for each of them, which is not good enough for a driver people
+	                  develop against: on 68k address 0 is readable, so the old
+	                  behaviour was not a clean crash but twelve bytes of the exception
+	                  vector table read as geometry. The cost is two instructions per
+	                  call, a register move and a never-taken branch.
+
+	                  glNormal3fv TAKES DISPATCH SLOT 205, appended. It had an entry
+	                  point in the driver carrying a NULL guard that nothing could
+	                  reach: no slot, and both client headers expanded the three
+	                  components onto glNormal3f instead. Both headers now name it
+	                  directly.
+
+	                  THE ABI DOES NOT MOVE FOR THIS. MINIGL_DISPATCH_ABI_VERSION stays
+	                  5 and structSize is tested as "at least mine", so a client built
+	                  against the 29.0 headers still opens this library and needs no
+	                  rebuild; only a client that wants to call glNormal3fv has to be
+	                  rebuilt. A client built against these headers will not open an
+	                  older library, which is the direction that check exists for.
+
+	                  MGL_FLATFAN AND MGL_FLATSTRIP ARE REMOVED. <mgl/gl.h> no longer
+	                  defines them and glBegin records GL_INVALID_OPERATION for their old
+	                  values, 0x7013 and 0x7014. Use GL_TRIANGLE_FAN or
+	                  GL_TRIANGLE_STRIP; for 2D work set a window-space projection,
+	                  glOrtho(0, width, height, 0, -1, 1) over an identity modelview,
+	                  which puts a vertex at the pixel it names.
+
+	                  They were MiniGL modes that took device coordinates with the
+	                  matrices and viewport bypassed. The bypass went when the CPU
+	                  transform moved to hardware, leaving the names accepted and drawn
+	                  as plain fans and strips, so a caller window coordinates were
+	                  multiplied by whatever matrix was current. An accepted mode that
+	                  does not honour its contract is worse than one that is refused,
+	                  which is why the names go rather than being documented as
+	                  synonyms.
+
+	                  Nothing shipping called them. The eight sites in glquake,
+	                  glquakelib and Heretic II ref_gl_lib already draw under a
+	                  pixel-space glOrtho and needed only the mode name changed; warp.c
+	                  and addtest.c, which relied on the bypass, gained a glOrtho of
+	                  their own. demos/repro_untex_blend_hang.c keeps its call and no
+	                  longer compiles: it reproduced R_PolyBlend MGL_FLATFAN draw,
+	                  which no longer exists.
+
+	                  glBegin FLAGS GL_INVALID_ENUM FOR AN UNRECOGNISED MODE, where it
+	                  used to flag GL_INVALID_OPERATION. GL 1.1 specifies
+	                  GL_INVALID_ENUM for an unaccepted mode and reserves
+	                  GL_INVALID_OPERATION for a glBegin nested inside another glBegin
+	                  -- a case this driver does not detect at all, so the default arm
+	                  was raising the error belonging to the check that is missing. The
+	                  block is still discarded: the arm clears CurrentDraw, so the
+	                  matching glEnd drops it.
+
+	1.15 (20261004) - 28 AREAS, one revision for the day.
+
+	                  GL_COLOR_MATERIAL. The named material component tracks the per-
+	                  vertex colour. Two things were wrong: glEnable(GL_COLOR_MATERIAL)
+	                  fell through MGLSetState's default arm and recorded
+	                  GL_INVALID_ENUM, which is fatal to a client that treats a pending
+	                  error as such, and glColorMaterial did not exist at all. All five
+	                  modes work, and glIsEnabled, GL_COLOR_MATERIAL_FACE and
+	                  GL_COLOR_MATERIAL_PARAMETER answer. Every term the colour replaces
+	                  stays LINEAR in it, so light.c folds each one to K0 + K1 * C and
+	                  the lit uniform tail is EXTENDED by ten words rather than
+	                  rearranged -- words 0..34 keep their meaning, so the five shaders
+	                  that read the plain tail are untouched. The four new vertex shaders
+	                  are the lit untextured, textured, real-w and multitexture shaders
+	                  plus 27 instructions each, 197 to 206 of 256; the fragment side
+	                  needed nothing, the lit colour already arriving as varyings. A
+	                  colour-material draw carries the colour attribute record again --
+	                  being lit is what frees it -- which makes the lit textured shapes
+	                  the first in the driver to use a FOURTH attribute record. Dispatch
+	                  slot 203 so a library client can call it. Hardware-verified 14/14
+	                  by milestone_l83_colormaterial build 3, whose cells 2 and 3 probe
+	                  one quad at 25% and 75% to tell a per-vertex colour from a per-draw
+	                  one. Also corrected: two AutoDoc paragraphs that still said these
+	                  capability tokens were not defined in <mgl/gl.h>, which the 3
+	                  October header alignment had made untrue.
+
+	                  GL_BLEND AND GL_ADD TEXTURE ENVIRONMENTS, on unit 0. GL 1.1 names
+	                  four modes and this driver had two and a half: GL_MODULATE is what
+	                  the textured fragment shaders compute, and GL_REPLACE and GL_DECAL
+	                  feed white as the primary colour so that multiply becomes the
+	                  identity. GL_BLEND cannot borrow that trick. Four new fragment
+	                  shaders, flat and smooth for each mode, 23 to 39 instructions,
+	                  variant table 91 -> 95. GL_BLEND is computed as Cp + Cs*(Cc - Cp),
+	                  a lerp between the primary and environment colours, so it stays in
+	                  [0,1] and needs no clamp; GL_ADD is the one mode that can exceed 1
+	                  and clamps. No RGB/RGBA split was needed: an RGB internal format
+	                  has its alpha forced to 1 at upload, so Av = Ap * As already gives
+	                  GL's Av = Ap. The two shapes with variants are flat textured and
+	                  smooth textured; a fogged, alpha-tested, lit, multitextured or
+	                  point-smooth draw renders GL_MODULATE and says so once per run.
+	                  GL_TEXTURE_ENV_COLOR, which only GL_BLEND reads, gained storage per
+	                  unit and a real glTexEnvfv at dispatch slot 204 -- gl.h had mapped
+	                  that spelling onto GLTexEnvi as (GLint)params[0], so the pname
+	                  could not be expressed. glTexEnvi now validates the mode as well as
+	                  target and pname, where an unsupported one was stored and then
+	                  rendered as GL_MODULATE. Hardware-verified 12/12 by
+	                  milestone_l84_texenv_blend_add build 2. Also fixed, found by that
+	                  demo and present since the environment became unit state:
+	                  GL_REPLACE and GL_DECAL on a FLAT textured draw rendered
+	                  GL_MODULATE, the white substitution reaching only the smooth pack
+	                  arms and not the four colour words the flat families modulate by.
+
+	                  TWO DEAD GLcontext FIELDS RETURNED TO THE RESERVE. CurWriteMask
+	                  and CurDepthTest were written by MGLSetState and read by nothing:
+	                  the draw path and mgl_QueryState take depth state from DepthMask
+	                  and DepthTest_State. Both are renamed unused_5 and unused_6,
+	                  joining unused_3 and unused_4 -- GLboolean is unsigned int here,
+	                  so all four are the same four bytes and hold anything a GLenum
+	                  slot can. No offset moves, so an already-compiled client is
+	                  unaffected; a client that referenced either NAME uses the GL
+	                  query instead.
+
+	                  FOUR LEAKS AND LIBRARY-WIDE STATICS. A static in the resident
+	                  minigl.library is per-LIBRARY, not per-program, so whatever one
+	                  program leaves in one is what the next program starts with.
+	                  mglProposeCloseDesktop needed TWO mechanisms, because its flag
+	                  was wrong in two independent ways. The flag is now CAPTURED into
+	                  the context when the display opens, and the close path reopens
+	                  the Workbench only if that captured value says this context
+	                  closed it -- which fixes a flag changed DURING a context's life,
+	                  where the close path could leave the Workbench closed or reopen
+	                  one that was never closed. The capture does nothing for the
+	                  carry-over, so the flag is also CONSUMED as it is captured: one
+	                  call applies to the next display opened and no further. It is a
+	                  library-wide static in a resident library, so one program's
+	                  GL_TRUE was still being read when the next program's display
+	                  opened -- confirmed on hardware, Quake 2 closing the Workbench
+	                  and ioq3 then inheriting the request although its own
+	                  r_closeworkbench was off. Consumed where the display opens
+	                  because that is the only place every caller reaches: MGLInit is
+	                  NOT in the dispatch table, so a library client cannot call it,
+	                  and the resident library is what the games run on. MGLInit
+	                  resets it as well, which reaches static clients only and covers
+	                  one further case, a program that sets the flag and never creates
+	                  a context. The captured value takes the reserved GLcontext slot
+	                  that was unused_3, renamed in place, so no field moves and no
+	                  client rebuilds. MGLTexMemStat's two counters are reset at context
+	                  delete, and a non-zero current there prints a warning -- that is
+	                  texture memory the context never gave back, and the call site
+	                  which read both counters into unused locals now says so.
+	                  glDeleteLists frees a list's batches but never the name table:
+	                  the table, and the batches of any list still undeleted, are
+	                  returned at context teardown. MGLGetInputWindowHandle's
+	                  backdrop-window failure printed nothing outside a debug build,
+	                  where D() compiles away, so a program whose keyboard and mouse
+	                  callbacks never fired had no way to tell why; it warns now. All
+	                  four AutoDoc NOTES corrected, two of which had stated the old
+	                  behaviour explicitly.
+
+	                  AND THE SIBLING REQUESTS GOT THE SAME TREATMENT. Every
+	                  mglChoose and mglProhibit setter writes a library-wide static,
+	                  and MGLDeleteContext reset exactly one of them -- the buffer
+	                  count -- with a comment explaining why that mattered. The same
+	                  reasoning applies to all ten, so all ten are reset there now:
+	                  window mode, pixel depth, guard band, the mipmap and
+	                  alpha-fallback flags, the vertex, multitexture and texture-name
+	                  buffer sizes, the buffer count and the close-desktop proposal.
+	                  WINDOW MODE was the one with teeth: glquake and Quake 2 call
+	                  mglChooseWindowMode only in their windowed branch, so run after
+	                  a program that chose windowed they inherited it and opened in a
+	                  WINDOW -- hardware-confirmed with ioq3 at r_fullscreen 0
+	                  followed by glquake. The reset body sits beside the
+	                  declarations, not in MGLDeleteContext, so the repeated default
+	                  values cannot drift from the ones they mirror. None of these is
+	                  read after context creation, so MGLResizeContext is unaffected.
+	                  A program that exits WITHOUT deleting its context never
+	                  reaches that reset, and the statics belong to the library
+	                  rather than to it, so minigl.library restores the defaults when
+	                  a new client opens it -- on the 0 -> 1 transition only, so a
+	                  second concurrent opener cannot change an active client's
+	                  setting. It does that by calling each PUBLISHED setter in turn,
+	                  which is the only kind of function reachable from there; a hook
+	                  already existed for the window mode alone. MGLInit cannot serve:
+	                  the library calls it behind a guard, so it runs once per library
+	                  lifetime rather than once per program. A static build needs
+	                  none of this, its statics being process-private.
+	                  ELEVEN of the twelve are now one struct with the defaults in a
+	                  single designated-initialiser macro, so the two copies that had
+	                  to be kept in step are one; the twelfth is the Z-buffer depth,
+	                  whose request is a backend global and was carrying over on BOTH
+	                  paths because nothing reset it at all. It does NOT make the library reentrant:
+	                  gl.h expands every gl* macro to GLFoo(mini_CurrentContext, ...)
+	                  188 times, so the single current-context global is what makes
+	                  this driver single-context, and it is compiled into every
+	                  client that exists.
+
+	                  EVERY GL 1.1 SPELLING OF glTexCoord AND glVertex, and five more
+	                  names that needed no dispatch slot. A client written against
+	                  standard GL headers failed to COMPILE, not to run.
+	                  <mgl/gl.h> carried four of glTexCoord's thirty-two spellings and
+	                  seven of glVertex's twenty-four; all of them are reachable now,
+	                  as macros onto the four and three real entry points -- a
+	                  1-component texcoord defaults t to 0, a 3-component one passes r
+	                  for glTexCoord4f to discard, a 2-component vertex goes to
+	                  glVertex2f, a 3-component one defaults w to 1, and a vector form
+	                  expands elementwise because there is no GL*4dv to call. The 44
+	                  new macros were GENERATED rather than typed, and every one of
+	                  them is called once by a probe compiled on BOTH linkages, since
+	                  44 in each header cannot be checked by eye.
+	                  Also named: GL_POINT_SMOOTH_HINT, GL_LINE_SMOOTH_HINT and
+	                  GL_POLYGON_SMOOTH_HINT, which glHint accepts and drops like the
+	                  two it already did -- GL lets an implementation ignore any hint,
+	                  so refusing them gained nothing; GL_TEXTURE0 to GL_TEXTURE3 with
+	                  the same values as the _ARB tokens, plus glActiveTexture and
+	                  glClientActiveTexture, the spellings multitexture took core in
+	                  GL 1.3; glNormal3fv, expanded onto glNormal3f because the
+	                  GLNormal3fv in the driver has no dispatch slot and a library
+	                  client cannot reach it; glLockArraysEXT and glUnlockArraysEXT,
+	                  the names GL_EXT_compiled_vertex_array itself uses; and
+	                  glutLeaveMainLoop, freeglut's name for clearing the Running flag
+	                  glutMainLoop waits on. Ten AutoDoc NOTES corrected, nine of
+	                  which had stated the OPPOSITE -- that these spellings and names
+	                  did not exist.
+
+	                  AND A DUPLICATE DEFINITION THAT BROKE EVERY LIBRARY CLIENT.
+	                  <libraries/minigl_dispatch.h> defined MGLD_glTexEnvfv twice:
+	                  the pre-slot version, which passed only (GLint)*param to
+	                  GLTexEnvi, was left in place when the real four-float slot was
+	                  added. Two conflicting static inlines of one name is a hard
+	                  error, so that header had not compiled for a library client
+	                  since. Nothing caught it because no library client was rebuilt
+	                  in between; glxsglut, which is the only one that exercises
+	                  client header C, now compiles 16 of 16 again. A sweep of the
+	                  header found no second case: 215 distinct MGLD_ inlines and 174
+	                  redirects, each naming one target.
+
+	                  THE MATRIX DEBUG PRINTS, WHICH WERE SHIPPING. MGLPrintMatrix had no
+	                  GL_TEXTURE arm, so it printed the PROJECTION matrix for a texture-mode
+	                  request, and MGLPrintMatrixStack could not print the texture stack at
+	                  all. Both handle all three modes now, falling through to projection for
+	                  a mode that is none of them, and an empty stack prints Empty.
+
+	                  MORE TO THE POINT, ALL THREE PRINT BODIES ARE BEHIND #ifdef DEBUG NOW
+	                  rather than #ifndef NDEBUG. Nothing anywhere defines NDEBUG, so those
+	                  printf bodies were compiled INTO the shipped minigl.library; they are
+	                  compiled out unless a build asks for them, which is the gate the rest of
+	                  the driver already uses for its debug output. Verified by compiling
+	                  matrix.c both ways: no printf reference in the ordinary build, one with
+	                  -DDEBUG. Four AutoDoc NOTES follow -- two stated the missing arm
+	                  outright, and one said the function does print in the library build.
+
+	                  THE MAIN LOOP AND THE WINDOWS IT TOUCHES. MGLMainLoop ADDS its four
+	                  IDCMP classes to whatever the window already asked for instead of
+	                  overwriting them, so an adopted window keeps its own. Three are withheld
+	                  while the loop owns the port, because it cannot honour them:
+	                  IDCMP_DELTAMOVE, which would turn the absolute mouse coordinates the
+	                  handler is documented to receive into deltas -- and all four games set
+	                  that flag in their own ModifyIDCMP, so a developer copying that flag set
+	                  is who it would reach; the VERIFY classes, which need a prompter reply
+	                  than a loop that may run an idle callback first; and
+	                  IDCMP_REFRESHWINDOW, which needs a BeginRefresh/EndRefresh pair the loop
+	                  does not have. Every other class is replied and dropped, as the loop
+	                  already does with anything it has no arm for.
+
+	                  WITH NO IDLE FUNCTION THE LOOP WAITS on the window's UserPort instead
+	                  of spinning on GetMsg. It flushes the pending render first, because
+	                  WaitPort is a library call and a key handler's own drawing can leave the
+	                  bitmap lock held -- the same rule the flush before GetMsg answers -- and
+	                  it re-tests Running so a handler that called MGLExit is not left waiting
+	                  for an event nobody will send. This GLUT layer installs an idle callback
+	                  unconditionally, so only a direct MGL user reaches the branch. Nothing in
+	                  the tree was such a user -- all 37 direct-MGL demos install an idle
+	                  function -- so demos/milestone_l62_mainloop_noidle was written to be one,
+	                  and verified it on hardware: it installs an idle function for a first
+	                  phase, removes it with MGLIdleFunc(ctx, NULL) for a second, and draws
+	                  only from its key and mouse handlers after that. Waking per event,
+	                  drawing from a handler across the flush, and returning on MGLExit all
+	                  hold. The two-phase split is the control: the first phase takes the
+	                  unchanged path, so a fault there would not be this row.
+
+	                  mglSetPointer AND mglClearPointer ACT ON THE INPUT WINDOW. v3dWindow
+	                  cannot serve: it is NULL in fullscreen and for a bitmap context, while
+	                  vid_DeletePointer frees the single library-wide sprite whether or not it
+	                  cleared a window -- so with v3dWindow a fullscreen mglClearPointer frees
+	                  the sprite the backdrop window is still displaying and restores nothing.
+	                  A fullscreen program gets its pointer back, and the next mglSetPointer
+	                  blanks it again. Windowed and adopted-window contexts are unaffected,
+	                  the two fields being the same window there.
+
+	                  MGLWriteShotPPM KEYS ON THE RENDER TARGET, so a windowed shot is the GL
+	                  drawable with no title bar or frame. v3dRastPort is allocated by exactly
+	                  the three paths that render into an offscreen bitmap -- windowed,
+	                  adopted window and bitmap context -- and is NULL only in fullscreen,
+	                  where the screen's own front buffer is read. One test replaces three
+	                  branches. It has to be that test rather than the absence of v3dWindow:
+	                  v3dScreen is non-NULL when windowed, being LockPubScreen's screen or the
+	                  host window's WScreen, so a windowed context reaching the screen branch
+	                  would capture the whole Workbench screen.
+
+	                  THE MOUSE BUTTON MASK IS READ FROM THE MESSAGE. MGLMainLoop handed
+	                  the MGLMouseFunc handler a mask accumulated from the SELECTDOWN and
+	                  SELECTUP codes, which stays stuck when a release is never delivered to
+	                  the window; it now reads each message's own Qualifier, a live snapshot of
+	                  all three buttons that also reports one already held when the loop was
+	                  entered. Each bit is tested on its own, because the two orders are
+	                  reverses of each other -- qualifier MIDBUTTON 0x1000, RBUTTON 0x2000,
+	                  LEFTBUTTON 0x4000 against MGL_BUTTON_LEFT 1, RIGHT 2, MID 4 -- so a shift
+	                  would swap left and middle. Whether a qualifier can be trusted for this
+	                  is a property of the input stack and no classic-Amiga autodoc or source
+	                  states it, so it was MEASURED on the target by
+	                  demos/milestone_l61_mouse_qualifier, which runs its own GetMsg loop off
+	                  mglGetInputWindowHandle and touches no driver code: a press message
+	                  carries its own bit, the matching release has it clear, and a move while
+	                  held carries it. The MOUSEBUTTONS and MOUSEMOVE arms now share one body,
+	                  a button event reporting state and position exactly as a move does.
+
+	                  MGLWriteShotPPM WRITES A FILE FROM minigl.library. It never could:
+	                  the library is linked -nostdlib -nodefaultlibs and supplies its own
+	                  freestanding runtime, in which fopen returned 0 unconditionally, fwrite
+	                  discarded its buffer and fprintf diverted to the debug channel. The
+	                  function checks fopen for NULL and returns quietly, so every shared-
+	                  library client -- glquakelib, Quake 2, Heretic II, ioq3 and glxsglut, all
+	                  of which link -lminigl -- got a silent no-op, while the static builds and
+	                  every demo wrote their screenshots normally through clib2. A SnoopDOS
+	                  trace showed the symptom exactly: the Lock calls that search for a free
+	                  quake00..99.ppm name, then no Open at all. fopen, fclose and fwrite are
+	                  now dos.library Open, Close and Write, a FILE * being the BPTR itself,
+	                  with no buffering and nothing needing any; a short Write fails the
+	                  function instead of leaving a truncated PPM.
+
+	                  THE P6 HEADER IS BUILT BY HAND for the same reason. The library has no
+	                  printf-family formatting of any kind, so the %d in the old
+	                  fprintf(f, "P6\n%d %d\n255\n", ...) expanded to nothing and the header
+	                  would have been unparseable even once fopen worked. others.c no longer
+	                  names fprintf at all. The replacement is byte-identical to the format it
+	                  replaces, checked across eleven sizes including 0x0 and 65535x65535.
+	                  Resolution is unchanged in both builds: one others.o serves the static
+	                  archive and the library, its fopen binding to clib2 in the first and to
+	                  the shim in the second, exactly as malloc, free and memcpy already did.
+
+	                  FIVE STATE QUERIES THAT WERE MISSING, and one setter bug behind
+	                  them. glGetIntegerv and its three siblings now answer
+	                  GL_BLEND_EQUATION, reverse-mapped from the hardware mode through the
+	                  exact inverse of glBlendEquation's own switch, which is the only writer
+	                  of either equation field and maps the five core GL equations one-to-one
+	                  onto V3D modes; GL_DEPTH_CLEAR_VALUE; GL_POLYGON_OFFSET_FACTOR and
+	                  GL_POLYGON_OFFSET_UNITS; and glGetPointerv answers
+	                  GL_NORMAL_ARRAY_POINTER, which correctly reports NULL until
+	                  glNormalPointer, that array having no placeholder address.
+
+	                  THE DEPTH CLEAR VALUE IS A GLdouble, so glGetDoublev answers it from the
+	                  field directly rather than through the shared float table, exactly as it
+	                  already does for GL_DEPTH_RANGE. Through the table, 0.1 would come back
+	                  as 0.100000001490116.
+
+	                  GL_BLEND_SRC_RGB, GL_BLEND_DST_RGB, GL_BLEND_SRC_ALPHA and
+	                  GL_BLEND_DST_ALPHA are new in <mgl/gl.h> and answer too. GL assigns DST
+	                  BEFORE SRC in that range -- 0x80C8 is the destination factor, 0x80C9 the
+	                  source -- which is the reverse of how the pairs are usually written, so
+	                  the four values are checked against Mesa's glext.h and three other
+	                  headers and pinned by a compile-time probe against the client header.
+	                  They are plain #defines: no dispatch slot, no table entry, no structSize
+	                  change and no ABI bump, the existing slots for all five entry points
+	                  already being published.
+
+	                  AND glBlendFuncSeparate WAS RECORDING THE WRONG ARGUMENTS. It wrote the
+	                  GL-level SrcAlpha/DstAlpha fields from srcRGB/dstRGB rather than from
+	                  srcAlpha/dstAlpha. Not a rendering bug: the backend's own
+	                  blend_alpha_srcmode/dstmode already took the correct arguments and the
+	                  hardware does apply independent alpha factors, so only what a query
+	                  would report was wrong -- which is why it survived until there was a
+	                  query. The fields are also initialised to GL's GL_ONE/GL_ZERO now
+	                  instead of 0/0, and that half is load-bearing rather than cosmetic:
+	                  the setter early-outs on the mapped hardware factors, so a program that
+	                  asks a fresh context for the defaults it already has never reaches the
+	                  store and would have read back GL_ZERO as its source factor.
+
+	                  No caller anywhere queries these names -- a sweep of glquake,
+	                  glquakelib, Quake 2, ioq3, Heretic II, glxsglut, mglq3 and every demo
+	                  found none -- so nothing existing could test them and
+	                  demos/milestone_l85_state_queries_blend is the instrument, 15 self-
+	                  scoring cells. Three of them carry the weight: the fresh-context alpha
+	                  defaults, which only an untouched context can show; the separate-blend
+	                  pair given four DISTINCT factors, since writing the colour arguments
+	                  into the alpha fields passes any test that reuses a value; and exact
+	                  equality on the GLdouble path. Two more guard the opposite mistake,
+	                  that the new names stay glGet names rather than glIsEnabled ones, and
+	                  that answering them leaves no error on the sticky flag.
+
+	                  Eight AutoDoc NOTES paragraphs follow, five of which stated outright
+	                  that these names are not answered. Two were already false before this
+	                  work and are corrected while that block is open: GL_POLYGON_MODE is
+	                  documented as answering one value where the code returns two, and the
+	                  get table's exclusion list named the client-array enables although
+	                  GL_NORMAL_ARRAY is answered. The source comment above the query table
+	                  carried the same polygon-mode claim.
+
+	                  THE REST OF THE MISSING STATE QUERIES, rows 24 to 27 of the same
+	                  queue. glGetPointerv answers NULL for an array that was never given a
+	                  pointer. Context creation points the vertex, colour and unit-0 texcoord
+	                  arrays into its own staging buffer rather than leaving NULL, so the draw
+	                  path's "enabled and not NULL" guard keeps passing for an array enabled
+	                  without a pointer -- and that path really does read through it, so the
+	                  initialisation is deliberately untouched. The placeholder is recognised
+	                  at query time instead, by recomputing the same address. Only those three
+	                  have one; unit 1, index, edge-flag and normal are already NULL from the
+	                  zeroed allocation.
+
+	                  THE SIX CLIENT-ARRAY ENABLES ARE ANSWERED, by glIsEnabled and by all
+	                  four getters, where every one of them recorded GL_INVALID_ENUM. They go
+	                  into the shared query table rather than into arms of glIsEnabled's own:
+	                  that function routes its shared group through the table, so a label
+	                  there with no matching arm would fall past the switch and return
+	                  GL_FALSE with NO ERROR AT ALL, which is worse than the error it
+	                  replaces. GL_TEXTURE_COORD_ARRAY reads the CLIENT active unit's bit --
+	                  there is one per unit -- not the server-side unit GL_TEXTURE_2D reads;
+	                  the two fields are independent.
+
+	                  MGL_PERSPECTIVE_MAPPING IS STORED AND READABLE. The setter accepted it
+	                  and stored nothing, so glIsEnabled fell through to GL_INVALID_ENUM and
+	                  GL_FALSE. It takes the reserved GLenum slot that was unused_4, renamed
+	                  in place so no field moves and no client needs rebuilding, and defaults
+	                  GL_TRUE because this hardware is always perspective-correct. Nothing
+	                  reads it to render: there is no toggle, and the non-perspective packet
+	                  is never emitted. GL's state machine says report what was set, so a
+	                  program that disables it reads back GL_FALSE while rendering does not
+	                  change -- which is what glquake with gl_affinemodels, and ioq3's 2D
+	                  setup, actually do. That is the bargain the three state-only
+	                  capabilities already keep.
+
+	                  GL_FOG_COLOR READS FOUR COMPONENTS, as GL defines it, where it read
+	                  three and left the alpha out. The alpha is inert -- GL 1.1's fog blend
+	                  applies to R, G and B only -- so it is stored for completeness and
+	                  nothing renders from it.
+
+	                  THE CALLERS HAD TO MOVE FIRST. Reading the fourth element of an array a
+	                  caller only sized for three is an out-of-bounds read, and glquake and
+	                  glquakelib both passed GLfloat fogcolors[3]. Both are widened to four
+	                  with alpha 1.0. A sweep of every glFogfv call site in every tree found
+	                  no others: Heretic II's three renderer variants, all five glxsglut
+	                  scenes and all seventeen demos already pass four. The one remaining
+	                  three-element array is in base MiniGL's own test program, which no build
+	                  compiles -- and base MiniGL reads three components too, so within this
+	                  lineage a short array had always been safe. That is why the games
+	                  carried it.
+
+	                  Row 27 is hardware-verified by glquake v212 on library b91: fog renders
+	                  identically, which is the whole claim. Rows 24 to 26 have
+	                  demos/milestone_l86_clientstate_queries, whose cells for the pointers
+	                  and the six enables must run before anything in the program sets either,
+	                  an untouched context being the only thing that can show them.
+
+
+	1.14 (20261003) - 14 AREAS, one revision for the day.
+
+	                  glReadPixels' NOTES now say how big the destination has
+	                  to be. GL_PACK_ALIGNMENT pads every row up to a multiple of
+	                  itself, 4 by default, so width*height*components is short
+	                  whenever the row is not already a multiple of it: a 150-wide
+	                  GL_RGB read writes as far as byte 67798 of the 67800 such a
+	                  rectangle needs, where 150*150*3 reserves 67500. Measured on
+	                  hardware, not derived -- milestone_l71_quadric_drawstyle
+	                  build 3 fills its destination with a sentinel and reports
+	                  the highest byte each of its fourteen reads changed. The
+	                  same padding applies to the SOURCE of an upload, so
+	                  glPixelStorei now states the rule for both directions and
+	                  glTexImage2D and glTexSubImage2D say a tightly packed
+	                  image needs GL_UNPACK_ALIGNMENT 1. No code changed: the
+	                  packing already followed GL 1.1 section 3.6.4.
+
+	                  glutGet answers every query GLUT 3.7 defines, where
+	                  GLUT_ELAPSED_TIME was the only one implemented and every other
+	                  returned 0 -- indistinguishable from a genuine zero, and several
+	                  of these legitimately ARE zero. An unrecognised query now returns
+	                  -1, which is not a choice made here: it is GLUT's own default arm
+	                  (glut_get.c:239) and already this file's convention, since
+	                  GLUTGameModeGet returns -1 where no value has been selected for
+	                  exactly the same reason. The answers come from real state --
+	                  the context's drawable size, its zbuffer_bits, the client area's
+	                  origin from the window's borders, the screen from the window --
+	                  or are fixed by the PIXFMT_BGRA32 surface, or are zero because
+	                  the feature does not exist here, which is now a readable fact
+	                  rather than a placeholder. THE TOKENS ARE SPELLED NUMERICALLY in
+	                  the driver: mgl/glut.h defines GLUT_ELAPSED_TIME alone of the
+	                  query set and client headers are frozen, so the caller that
+	                  reaches the rest is a library client built against real GLUT
+	                  headers; every value was read out of GLUT's own header rather
+	                  than recalled, and GLUT_ELAPSED_TIME already being 0x02BC is what
+	                  confirms this header's numbering is GLUT's.
+	                  GLUT_WINDOW_FORMAT_ID reports the screen's display mode ID, the
+	                  AmigaOS counterpart of the X visual id GLUT returns there.
+	                  GLUT_WINDOW_CURSOR answers GLUT_CURSOR_INHERIT, GLUT's own initial
+	                  value for every window. GLUT_MENU_NUM_ITEMS answers 0 as this
+	                  driver's choice, GLUT having no defined behaviour for a program
+	                  with no menus.
+	                  glutInitWindowPosition now RECORDS its arguments instead of
+	                  discarding them -- it still cannot move a backdrop window, but
+	                  GLUT_INIT_WINDOW_X/_Y had nothing to report before.
+
+	                  glutInitDisplayMode's mode word is now READ, at window creation,
+	                  where GLUT reads it. It was stored and never examined, so every
+	                  request succeeded and silently produced an RGB single-buffered
+	                  visual. GLUT_INDEX, GLUT_ACCUM, GLUT_STENCIL, GLUT_STEREO and
+	                  GLUT_LUMINANCE are REFUSED there: glutCreateWindow and
+	                  glutEnterGameMode return 0 and name the offending bits, where GLUT
+	                  fails the window fatally. GLUT_MULTISAMPLE is accepted and the bit
+	                  dropped, as GLUT drops it, leaving GLUT_WINDOW_NUM_SAMPLES to
+	                  report 0. GLUT_DOUBLE is accepted and downgraded, a deliberate
+	                  divergence from GLUT's refusal, because double buffering is
+	                  compiled out of the driver and every GLUT program asks for it;
+	                  GLUT_WINDOW_DOUBLEBUFFER reports 0. The absence of a bit removes
+	                  nothing, a request naming a minimum, and an undefined bit is
+	                  ignored. GLUT_DISPLAY_MODE_POSSIBLE answers 0 for the refused set
+	                  plus GLUT_DOUBLE, from a mask derived from the refusal's, and 1
+	                  for GLUT_MULTISAMPLE as GLUT answers. glutGet's once-per-run
+	                  notices are at file scope and reset by glutInit, so a resident
+	                  library does not silence the second program to run.
+	                  Hardware-verified 8/8 by milestone_l73_display_mode build 1.
+
+	                  glutLeaveGameMode closes the display and ends the main loop. It
+	                  cleared the game-mode flag and nothing else, so
+	                  glutGameModeGet(GLUT_GAME_MODE_ACTIVE) reported 0 while the
+	                  fullscreen screen stayed open and the loop kept iterating. It now
+	                  calls MGLExit as well: the loop finishes its current iteration,
+	                  glutMainLoop returns, and the teardown there deletes the context
+	                  and closes the screen. The close is deferred rather than done in
+	                  place because the game-mode screen's backdrop window is the one
+	                  MGLMainLoop reads its events from, and this is called from a
+	                  callback with that loop on the stack. The flag reads 0 immediately
+	                  while the display survives one more iteration, so a program can
+	                  still capture a final frame. Ending the loop diverges from GLUT,
+	                  whose glutMainLoop never returns and whose other windows keep it
+	                  busy after game mode is left; this layer has one window, so
+	                  nothing remains to service. glutMainLoop refuses a loop entered
+	                  after the leave, performing the teardown instead, where GLUT makes
+	                  the equivalent case a fatal usage error. Hardware-verified 6/6 by
+	                  milestone_l74_leave_game_mode build 1.
+
+	                  The client headers are the working headers. mgl/gl.h now defines
+	                  glIsEnabled's 37 unimplemented GL 1.1 capabilities and mgl/glut.h
+	                  the 35 glutGet queries plus GLUT_CURSOR_INHERIT, each with its real
+	                  value, so a program built against these headers can name any of
+	                  them; the driver matched them as bare numbers before. The values
+	                  were obtained by mapping value to name out of real headers -- two
+	                  GL headers that had to agree on all 37, and GLUT's own for the
+	                  queries -- never by writing a name from memory.
+	                  The shared library's two copies of the ten mgl headers are now
+	                  VERBATIM copies of the driver's. The client copy had been a fork,
+	                  because mgl/gl.h was the one header that did not guard its gl*
+	                  macro block with USE_MGLAPI the way mgl/glut.h always has, and the
+	                  fork had drifted: it lacked MGL_MAX_TEXTURE_SIZE, carried GLCS_MASK
+	                  0x3F without GLCS_NORMAL and UWORD *ElementIndex, and had no
+	                  GLNormalPointer. gl.h carries the guard now, so there is nothing
+	                  left for a fork to hold. No dispatch slot, struct or ABI version
+	                  changed: this added token names, not entry points.
+
+	                  gluQuadricCallback exists, so a quadric has an error channel. Every
+	                  argument rejection in gluCylinder, gluSphere and gluDisk, and every
+	                  enum rejection in gluQuadricNormals, gluQuadricOrientation and
+	                  gluQuadricDrawStyle, reports through it -- seven sites counting
+	                  gluQuadricCallback's own unrecognised-`which` arm, which GLU routes
+	                  through the callback already registered. gluQuadricNormals and
+	                  gluQuadricOrientation also VALIDATE now, where they stored any
+	                  token unexamined; GLU validates both and refuses without storing.
+	                  gluQuadricTexture is deliberately left unvalidated, because GLU
+	                  does not validate it either. With no callback registered the
+	                  are silent and no GL error is raised, which is GLU's own behaviour:
+	                  its raiser reports only through a registered callback and never
+	                  touches the GL error flag. The one exception stays as it was -- a
+	                  NULL quadric records GL_INVALID_VALUE on the context, because there
+	                  is no quadric to carry a callback. GLU_ERROR and the two remaining
+	                  GLU error codes are now in mgl/gl.h. The dispatch table gains its
+	                  202nd function pointer, appended last so the positional initialiser
+	                  does not move; no struct or ABI version changed. Hardware-verified
+	                  11/11 by milestone_l75_quadric_callback build 1.
+
+	                  A draw with GL_LIGHTING on and every light disabled is LIT now,
+	                  where it was drawn unlit. GL's equation reduces to the material
+	                  emission plus the light model ambient times the material ambient
+	                  there, and both vanished while the vertex colour -- which GL says
+	                  lighting replaces -- appeared instead. The lit path's gate was
+	                  Lighting_State AND a non-zero light mask; it is Lighting_State
+	                  alone. The mask term had been excluded on the grounds that there
+	                  was no light to unroll and the lit shader would get an empty
+	                  uniform tail, which turned out to be the reason it works: a
+	                  disabled light's folded diffuse and specular are zeroed and the
+	                  emission and ambient product are folded into the base term
+	                  whatever the mask, so the shader computes base + 0 + 0. The lit
+	                  variant's other exclusions still apply, so such a draw that also
+	                  needs multitexture remains unlit. Those draws now take the
+	                  lit shader rather than the unlit one, which no game here is
+	                  affected by -- none enables GL_LIGHTING. Hardware-verified 9/9 by
+	                  milestone_l76_lighting_no_lights build 1, which reads each quad's
+	                  centre pixel back and compares it against the computed colour.
+
+	                  A LIT draw may also be FOGGED, untextured. The lit path refused any
+	                  draw that wanted fog, on the stated grounds that each excluded
+	                  feature would need its own lit twin. Fog is not that kind of
+	                  feature: every fog shader is a FRAGMENT shader, its factor comes
+	                  from the fragment's own interpolated w and its uniforms ride the
+	                  fragment stream, while the lit tail extends only the vertex block.
+	                  So the existing lit vertex shader pairs with the existing
+	                  untextured smooth-fog fragment shader, and the exclusion stood for
+	                  four weeks on the assumption that fog was a vertex-stage feature
+	                  like the rest. The change is one arm of the fragment-shader
+	                  selector plus dropping the term from the lit predicate: nothing was
+	                  assembled and no shader grew -- the lit vertex shader is 124
+	                  instructions of 256 and the smooth-fog fragment shader 50, and
+	                  being different stages they never had to fit one budget. A TEXTURED
+	                  lit draw with fog is still refused: its partner would be the
+	                  combined pair's fragment half, whose uniform stream differs and has
+	                  not been verified. Hardware-verified 6/6 by
+	                  milestone_l77_lit_fog build 1, whose fog ranges saturate in both
+	                  directions so that no cell depends on the fog distance.
+
+	                  ALPHA TEST now reaches an UNTEXTURED SMOOTH draw, and a LIT draw
+	                  may carry one. Two umbrella predicates selected an alpha-test
+	                  shader: one needed a flat shade model, the other needed a texture,
+	                  so an untextured smooth draw matched neither and got no alpha-test
+	                  discard whatever GL_ALPHA_TEST and glAlphaFunc were set to.
+	                  GL_SMOOTH being the default shade model, glShadeModel(GL_FLAT) was
+	                  in practice a precondition for an alpha test on an untextured draw.
+	                  The same missing family was why the lit path excluded alpha test: a
+	                  lit draw's fragment stage is smooth whatever the shade model, so
+	                  its alpha test needs a smooth-shape fragment shader, and only the
+	                  textured one existed. 14 fragment shaders were added, seven compare
+	                  functions without fog and seven with, each the untextured smooth or
+	                  smooth-fog shader with the threshold read and that function's
+	                  discard block spliced in; they are 24 to 53 instructions against a
+	                  cap of 256 and take the variant table from 70 entries to 84. A
+	                  MULTITEXTURED draw still gets no alpha test: that shape needs 42
+	                  more shaders. Hardware-verified 21/21 by
+	                  milestone_l78_smooth_untex_alphatest build 2, which reads each
+	                  quad's centre pixel back and checks both that a surviving fragment
+	                  keeps its colour and that a failing one leaves the background.
+
+	                  A LIT TEXTURED draw had the wrong colour, and had had since the lit
+	                  path went in. That shader clamps the computed colour to [0,1] with
+	                  three fmin instructions and took the 1.0 from the register its
+	                  untextured twin keeps it in -- but this variant reuses that
+	                  register as its GREEN accumulator, legally, w_m being dead by then.
+	                  So every channel was clamped against green instead of 1.0: a
+	                  material emission of 0.8/0.2/0.2 came out 0.2/0.2/0.2, green and
+	                  blue right by accident. 1.0 is now rematerialised into a register
+	                  dead since the specular logarithm, one instruction, taking that
+	                  shader to 129 of 256. It survived because nothing had hardware-
+	                  tested a lit textured draw at all: the lit path refused textured
+	                  fog and textured alpha test, and both lit milestones are
+	                  untextured. Hardware-verified by
+	                  milestone_l78_smooth_untex_alphatest build 2, cells 14 to 16.
+
+	                  TWO MORE LIT EXCLUSIONS CAME OFF: a lit draw may be TEXTURED AND
+	                  FOGGED, and a lit draw may be a SMOOTH POINT. Both are
+	                  fragment-stage, so neither needed a lit vertex shader, and what
+	                  settled each was reading the partner shader's uniform stream rather
+	                  than assuming it differed. FRAGMENT_TEXTURED_SMOOTH_FOG reads the
+	                  two TMU configs then eight fog words and no colour, which is
+	                  exactly what a lit textured fogged draw writes now that the four
+	                  fixed-colour words are suppressed for a lit draw. The smooth-point
+	                  discs read one uniform, the point size, and consume the TLB config:
+	                  the whole of what that block writes, a point's coordinate being an
+	                  implicit varying the hardware supplies. The lit arm takes the
+	                  SMOOTH discs whatever the shade model, since a lit draw's colour
+	                  arrives as a varying and the flat discs would read colour words it
+	                  does not write. Allowing textured fog also makes lit plus textured
+	                  plus fog plus alpha test reachable, so that selector became a
+	                  four-way onto the textured smooth fog alphatest family. Nothing was
+	                  assembled and the archive came out 336 bytes SMALLER. The lit
+	                  exclusion list is now three, multitexture and a real w and
+	                  clip-space, and all three are genuinely vertex-stage, each needing
+	                  a lit twin of a vertex shader that does not exist.
+	                  Hardware-verified 14/14 by milestone_l79_lit_fog_points build 1,
+	                  with milestone_l78_smooth_untex_alphatest build 3 still 21/21.
+
+	                  LIGHTING IS COMPUTED IN EYE SPACE. It was computed in object space:
+	                  the CPU carried the light and the view direction backwards through
+	                  the modelview once per draw so that the shader could dot them
+	                  against an untransformed normal. That is exact only while the
+	                  modelview's 3x3 is orthogonal times a uniform scale. The
+	                  unnormalised dot was never the problem -- dot((M^-1)^T n, d) is
+	                  dot(n, M^-1 d) -- but the divisor was |n| where GL wants |(M^-1)^T
+	                  n|, and the half-vector was built as normalize(L_obj + V_obj),
+	                  which is not normalize(L + V) carried backwards, so the specular
+	                  term could not be fixed by rescaling the normal either.
+	                  milestone_l80 build 1 measured the divergence on hardware before
+	                  anything was written: 3 of 6 cells, exactly the three non-uniform
+	                  scales, 62 grey levels of 255 apart. The shader now transforms the
+	                  vertex by the modelview and the normal by the 3x3
+	                  inverse-transpose, per vertex, and takes the light as stored,
+	                  glLightfv having already put GL_POSITION in eye coordinates. The
+	                  view direction leaves the uniform tail entirely, eye-space (0,0,1)
+	                  being a constant, and the tail goes from 17 floats to 35 to carry
+	                  the two matrices. The two lit vertex shaders are 170 and 175
+	                  instructions of 256; the second 4x4 per vertex that this was
+	                  refused on in September fits with room to spare, the per-shader cap
+	                  having stopped being 128 on 29 September. ONE DELIBERATE DEVIATION
+	                  COMES WITH IT: the transformed normal is always renormalised, which
+	                  is GL_NORMALIZE permanently enabled where GL defaults it off, so an
+	                  application that supplies a non-unit normal to scale brightness
+	                  gets a different answer. Hardware-verified 6/6 by
+	                  milestone_l80_lit_eyespace build 3, with
+	                  milestone_l79_lit_fog_points build 3 at 14/14 and
+	                  milestone_l78_smooth_untex_alphatest build 5 at 21/21 -- those two
+	                  being the only cover for the lit TEXTURED shader, which l80 never
+	                  exercises.
+
+	                  A LIT DRAW MAY CARRY A REAL PER-VERTEX W. The lit path refused one
+	                  because the real-w shape routes to its own vertex shader and no lit
+	                  twin existed. VERTEX_LIT_REALW is VERTEX_LIT_TEXTURED with three
+	                  changes and nothing else: w read from VPM index 3 rather than set
+	                  to 1.0, every later input index shifted by one because the position
+	                  record widens to four components, and the half-vector's plus-one
+	                  taken as a small immediate because the register that held 1.0 now
+	                  holds that w. 175 instructions of 256, and one shader suffices: the
+	                  real-w shape requires `combined` or `smooth_alphatest`, both
+	                  textured, and the lit predicate still excludes multitextured. The
+	                  fragment side needed nothing, a fragment shader seeing only
+	                  interpolated varyings. TWO THINGS WRITTEN AGAINST THE OLD EXCLUSION
+	                  MOVED WITH IT, and each cost a hardware round: the VPM input
+	                  segment size, because four position components make the input nine
+	                  words and so two sectors where the lit shapes had been given one,
+	                  and the normal buffer's offset, which was posbuf plus count times
+	                  three under a comment saying lit excluded a real w by construction
+	                  -- at a stride of four the normals landed on the last quarter of
+	                  the positions and nothing rasterised at all. Hardware-verified 7/7
+	                  by milestone_l81_lit_realw build 3, whose cell 3 lights with a real
+	                  diffuse light rather than emission alone so that the five shifted
+	                  input indices are checked by a value the normal decides. The lit
+	                  exclusion list is now two, multitexture and clip space, and they
+	                  are not the same size of work: multitexture needs new FRAGMENT
+	                  shaders as well, its existing ones having no colour varying to
+	                  carry a lit colour.
+
+	                  A LIT DRAW MAY BE MULTITEXTURED, for GL_MODULATE without fog. That
+	                  shape was the last one lighting refused, and the only one needing
+	                  work on BOTH stages: the multitexture fragment shaders compute
+	                  texel0 x texel1 and read no colour at all, so a per-vertex lit
+	                  colour had nowhere to go. VERTEX_LIT_MULTITEXTURE is
+	                  VERTEX_LIT_TEXTURED plus unit 1's texcoord pair, written straight
+	                  to output slots 6 and 7, with the normal's three input indices
+	                  shifted 5,6,7 to 7,8,9 because the texcoord attribute record now
+	                  declares four components; 179 instructions of 256.
+	                  FRAGMENT_LIT_MULTITEXTURE is FRAGMENT_MULTITEXTURE plus four colour
+	                  varyings, each channel becoming texel0 x texel1 x colour, which is
+	                  GL's own rule -- unit 0 modulates its texel with the primary
+	                  colour, and under lighting that colour is the lit one; 52
+	                  instructions. GL_DECAL and the fogged combines still render unlit,
+	                  each needing a lit fragment shader of its own; GL_REPLACE needs
+	                  none, texel1 correctly replacing the primary colour, and is left
+	                  outside the gate rather than special-cased. Hardware-verified 9/9
+	                  by milestone_l82_lit_multitexture build 1, whose two units carry
+	                  opposite constant texcoords into a 2x2 so that a pair landing on
+	                  the wrong varying slot reads a different texel. The lit exclusion
+	                  list is now clip space alone, which is unreachable: the CPU clipper
+	                  has no caller, and it interpolates colour and never a normal.
+		
+	1.13 (20261002) - 17 AREAS, one revision for the day.
+
+	                  glColorTable accepts GL_TEXTURE_2D, the target
+	                  GL_EXT_paletted_texture itself defines. Refusing it left a
+	                  client using the extension this driver advertises with a
+	                  sticky GL_INVALID_OPERATION, and its following
+	                  GL_COLOR_INDEX upload then failed too, no palette having
+	                  been stored. All three targets write the one context
+	                  palette; the glColorTable and glGetString NOTES now say what
+	                  per-texture behaviour is and is not delivered. Two leaks
+	                  closed with it: the context palette is freed at teardown
+	                  (1 KB per context, allocated whether a paletted texture is
+	                  uploaded or not), and glTexImage2D's out-of-memory path now
+	                  evicts the texture it frees from draw.c's pointer-keyed
+	                  state cache and from the per-unit bound_texture entries, as
+	                  glDeleteTextures already did.
+
+	                  The last four matrix calls without a glBegin/glEnd guard
+	                  have one: glScaled, glScalef, glTranslated and glTranslatef
+	                  refuse a call inside a block with GL_INVALID_OPERATION, as
+	                  their twelve siblings already did. glScalef is now a bare
+	                  forward to glScaled, because mgl/gl.h sent a static build's
+	                  glScalef to GLScaled while the shared library sent it to
+	                  GLScalef -- two bodies, each dead in one link mode, which a
+	                  fix could land in only one of. glRotatefEXT and
+	                  glRotatefEXTs now validate their axis selector with
+	                  GL_INVALID_ENUM instead of treating any unrecognised value
+	                  as GLROT_100, and glRotatefEXTs refuses a sine/cosine pair
+	                  whose squares do not sum to 1 with GL_INVALID_VALUE. All
+	                  four refusals happen before the call changes any state.
+
+	                  MGLCreateContextFromID refuses detectably. It returned NULL
+	                  but left w and h untouched, so a caller that ignored the
+	                  return value and used them read uninitialised memory; both
+	                  are now set to 0, giving a 0 x 0 that cannot be mistaken for
+	                  a mode. The current-context global is still deliberately
+	                  left alone, since clearing one the program already had would
+	                  turn a failed call into a broken program. demos/bounce.c,
+	                  the only caller in the tree, now checks the return and falls
+	                  back to MGLCreateContext.
+
+	                  glutSolidTorus clamps sides and glutSolidCone clamps slices, so
+	                  neither loses geometry at a large count. A vertex past the vertex
+	                  buffer is DROPPED with GL_OUT_OF_MEMORY flagged, so the torus used
+	                  to come out with holes and the cone's base disc was truncated while
+	                  its wall stayed whole. The cone takes ONE clamp for both halves,
+	                  the tighter of the two bounds, because its disc is a triangle fan
+	                  that tolerates nearly twice what the quad-strip wall does and two
+	                  different counts would seam them together. The bound is
+	                  glu_MaxSlices(), now shared with glu.c rather than recomputed.
+	                  RINGS is deliberately left unclamped: each ring is its own block,
+	                  so more rings never means more vertices per block.
+
+	                  glutKeyboardFunc reports the pointer position instead of 0,0.
+	                  An AmigaOS keystroke carries no position, so the shim now tracks
+	                  the pointer from mouse events and reports the last one seen;
+	                  both windows set WFLG_REPORTMOUSE, so that is continuous while
+	                  the pointer is over the window. The coordinates are TOP-ORIGIN,
+	                  which is GLUT's own convention (it passes the X11 key event's
+	                  x and y straight through, and those count y downward) and the
+	                  OPPOSITE of what MGLMouseFunc reports, so the trampoline flips
+	                  them. Passing them through unflipped would have handed every
+	                  GLUT application a mirrored y.
+
+	                  A second glutCreateWindow is refused with 0 instead of quietly
+	                  replacing the first. It used to reassign the current-context
+	                  global and LEAK the first context with its window or screen,
+	                  while returning 1 both times, so a caller believed it held
+	                  two windows that both had id 1. Real GLUT hands out
+	                  increasing ids and keeps every window; this shim has one
+	                  context and neither glutDestroyWindow nor glutSetWindow to
+	                  manage others with, so 0 -- the failure value both references
+	                  use -- is the honest answer. The check sits before
+	                  mglChooseWindowMode, exactly as glutEnterGameMode's does, so
+	                  a refused call cannot flip the window-mode flag under a live
+	                  context. The same flag covers both origins, so a window
+	                  after game mode is refused as well as a window after a
+	                  window.
+
+	                  A NULL quadric is diagnosed instead of ignored. All eight
+	                  quadric entry points -- gluDeleteQuadric, the four setters
+	                  and gluCylinder, gluSphere, gluDisk -- record
+	                  GL_INVALID_VALUE and return, where they used to accept NULL
+	                  in silence and turn an unchecked gluNewQuadric failure into
+	                  calls that looked like they worked and drew nothing. It is
+	                  reported on the GL context because that is the only channel
+	                  there is: GLU defines nothing for a NULL quadric, and the
+	                  quadric's own error callback cannot carry it when the
+	                  quadric is what is missing. The ARGUMENT rejections in the
+	                  three surfaces keep their silence on purpose -- those have a
+	                  quadric, so the callback is their right channel once it
+	                  exists.
+
+	                  glTexCoord4f no longer divides by a zero q. The infinity
+	                  did not stay in the texture coordinate: the draw path
+	                  reconstructs the vertex w as 1/q and multiplies x, y and z
+	                  by it, so a zero q sent a NaN POSITION to the GPU. A q at
+	                  or near zero is now treated as "no q" -- s and t stored as
+	                  given, q forced to 1.0, the ordinary w = 1 path -- with
+	                  1.0e-8 as the threshold, which is the Glide shim's own
+	                  guard on oow rather than a number chosen here. GL leaves
+	                  q = 0 undefined, so any finite answer conforms. The entry's
+	                  NOTES now also say that passing GL's own arguments MOVES
+	                  THE GEOMETRY rather than merely texturing wrongly, what to
+	                  use instead, why converting the convention without a
+	                  per-fragment divide would be the wrong half of the job, and
+	                  that BRender's own Glide shim already routes around this
+	                  function in two of its three paths.
+
+	                  MGLLockBack enforces what its own NOTES already warned
+	                  about. It handed out the driver's cached framebuffer
+	                  address whenever the context was not fullscreen
+	                  double-buffered, reporting success -- but that address is
+	                  only valid inside the AmigaOS bitmap lock the driver takes
+	                  per frame around the render, never while application code
+	                  runs, so it was always stale and writing through it went
+	                  into an unlocked bitmap. It now refuses unless
+	                  context->bitmapLock is actually held, which is the only
+	                  honest test: every UnLockBitMap site clears it, while the
+	                  cached address is deliberately left stale. Every refusal
+	                  path fills MGLLockInfo identically -- true geometry, NULL
+	                  base address, zero pitch -- and the context is marked
+	                  locked only on success. demos/smtest.c, the only caller,
+	                  already checked the return and now reports the refusal
+	                  instead of memsetting 20 bytes through the stale pointer.
+
+	                  glIsEnabled tells a bad enum apart from a capability this
+	                  driver does not have. A name that is no capability now
+	                  records GL_INVALID_ENUM, as GL 1.1 requires; it used to
+	                  answer GL_FALSE silently, which a save-and-restore helper
+	                  could not distinguish from "off", so it switched off
+	                  whatever it could not see. The 37 LEGAL GL 1.1
+	                  capabilities this driver does not implement -- stencil,
+	                  smooth, stipple, logic op, 1D texture, auto normal,
+	                  colour material, normalize, texgen r and q, the six clip
+	                  planes and the eighteen evaluator maps -- still answer
+	                  GL_FALSE with no error, because GL says querying those is
+	                  valid. They are spelled numerically in the driver since
+	                  mgl/gl.h defines none of them: the caller that reaches
+	                  that path is a library client built against its own GL
+	                  headers.
+
+	                  DOCUMENTATION ONLY, no code: glTexCoordPointer's NOTES now
+	                  say WHY only s and t are gathered, and that refusing size 3
+	                  or 4 is not available as a future change -- glquake binds a
+	                  3-component array and relies on the third component being
+	                  ignored, and a refused call fails closed, so refusing would
+	                  NULL the pointer and drop the texture. The entry also
+	                  records that the vertex's `q` is a reciprocal depth in
+	                  Glide's oow convention, not GL's homogeneous texture
+	                  coordinate, so an array's fourth component cannot simply be
+	                  fed into it.
+
+	                  mglChooseTextureBufferSize validates its argument, which it
+	                  never had. A size below 1 or above 1048576 is ignored and the
+	                  current value kept, checked again where the two name tables are
+	                  allocated, and reported on the serial line because the call
+	                  happens before any context exists. A stored 0 was a live memory
+	                  bug and not merely a bad setting: glGenTextures scanned a
+	                  zero-length table, found its candidate name 1, compared it with
+	                  == rather than >=, and so handed the caller a name that
+	                  glBindTexture then refused -- after writing the used flag past
+	                  the allocation. That test is now >=; a negative n records
+	                  GL_INVALID_VALUE and a NULL array returns, both of which
+	                  glDeleteTextures already did; and exhaustion records
+	                  GL_OUT_OF_MEMORY, 2.5's code for a resource limit, in place of
+	                  GL_INVALID_OPERATION, while setting the names it could not
+	                  produce to 0 rather than leaving the caller's array untouched.
+	                  The size stays a ceiling on the NAME and is not converted into a
+	                  memory budget: the name IS the array index, so a budget means a
+	                  name-to-object lookup on the bind path, and both the entry and
+	                  glBindTexture's own comment already say the ceiling is raisable
+	                  instead.
+		
+	                  MGLDrawMultitexBuffer validates TexEnv and reports a
+	                  mis-ordered call. Both of this entry's queue rows were one
+	                  divergence read from two ends -- "the order is inverted and
+	                  nothing is restored" and "it no longer draws or flushes
+	                  anything" -- so they closed together. The buffered two-pass
+	                  model is NOT restored, deliberately: multitexturing here is one
+	                  shader pass that samples both units, so there is no second pass
+	                  for BSrc/BDst to drive, and the original's own early-out is
+	                  `polypointer == 0` where there is no polypointer. Restoring it
+	                  would mean adding a deferral buffer to honour a call-order
+	                  convention. What shipped instead: a TexEnv outside
+	                  MODULATE/DECAL/REPLACE is refused with GL_INVALID_ENUM before
+	                  anything changes, where it used to leave the texture's combine
+	                  mode alone while still recording the value as unit 1's texenv,
+	                  so the recorded mode disagreed with the combine the draw took;
+	                  and reaching the call again with no multitextured draw in
+	                  between -- base MiniGL's order, in which nothing was drawn for
+	                  the previous call's state -- now says so once per run. The write
+	                  to the texture object's own texenv_mode is GONE: draw.c stopped
+	                  reading that field when the environment became per-unit, so the
+	                  write was dead, and its per-object permanence is what caused
+	                  glquake's white-texture bug in August. Both rows are latent in
+	                  shipping config, since glquake's only caller sits behind
+	                  gl_fake_multitexture, which that August fix defaulted to 0.
+		
+	                  glDeleteTextures no longer frees GPU memory that a binned
+	                  draw will name. The deferred-free park list defers a texture's
+	                  block past the frame still using it; when it was full this call
+	                  fell back to freeing at once, which is precisely the hazard the
+	                  list exists to prevent, and it was the only caller with an
+	                  unsafe fallback -- a rename that cannot park falls back to a
+	                  synchronous pass split, slow and correct. The row suggested
+	                  growing the list or blocking until the frame retires; only the
+	                  first works, and the reason is worth recording: the list
+	                  accumulates only between presents, and those blocks are not
+	                  marked submitted, so no wait retires them. The danger is in the
+	                  FUTURE, when the command list being built now is submitted, not
+	                  in a render running now. So the cap is raised from 512 to 4096,
+	                  a bound that can be stated rather than guessed -- a texture is
+	                  deleted once, so deletes in one frame are capped by the name
+	                  table, 4095 at the default, and a whole level teardown now fits
+	                  -- and the last resort is now a LEAK rather than a free, with a
+	                  counter. Leaking costs one block, bounded by that frame's
+	                  deletes; freeing hands the system pool memory the GPU will read,
+	                  corrupting whatever is allocated there next. A full list is
+	                  still flushed and retried first, because that does recover the
+	                  reachable case: a delete storm during a level load while the
+	                  previous frame's render is in flight.
+		
+	                  The texgen default mode is GL_EYE_LINEAR, GL's own, where it
+	                  had been GL_SPHERE_MAP. The entry described that as a deliberate
+	                  deviation; it protected nothing. The row's premise was that the
+	                  three games using texgen never name a mode and would all change
+	                  behaviour at once, and that is false: every texgen caller in the
+	                  tree sets its mode in the same breath as the enable -- Heretic
+	                  II's live renderer at unneeded/ref_gl_lib/gl_fmodel.c:490 and
+	                  :523, all six glxsglut scenes that use texgen across 29
+	                  glTexGeni calls, and every gears demo -- while glquake, Quake 2
+	                  and ioq3 use no texgen at all. The bare glEnable sites in
+	                  glxsglut scene05 inherit that scene's OWN earlier GL_SPHERE_MAP,
+	                  which is sticky state and not this default. So nothing in six
+	                  trees can observe the value, which makes this a free conformance
+	                  fix rather than the behaviour change the row feared. Both the
+	                  old and the new default are modes the driver performs, so
+	                  whether a coordinate gets generated is unchanged and no draw
+	                  path gains or loses work. gluQuadricTexture's note gained the
+	                  third mode in its list while this was checked.
+		
+	                  glCopyTexImage2D and glCopyTexSubImage2D carry the
+	                  framebuffer's alpha. Their two rows named three defects between
+	                  them and ONE was real. The copy read GL_RGB, which fills alpha
+	                  with 255, so every render-to-texture copy came out opaque and no
+	                  internalformat could recover the alpha -- while this framebuffer
+	                  does have an alpha channel, the BGRA32 target's fourth byte that
+	                  glReadPixels already returns for GL_RGBA. The read is GL_RGBA
+	                  now, and the DESTINATION decides whether the alpha is kept:
+	                  glCopyTexImage2D's internalformat, glCopyTexSubImage2D's own
+	                  texture base format, by the same rule any upload follows. The
+	                  other two claims were not defects. "Out-of-range texels black"
+	                  is a deliberate choice where GL leaves them undefined, and the
+	                  only change is that they are now OPAQUE black, since a zero
+	                  alpha would interact with alpha test and blending. "A CPU round
+	                  trip" is true and is not a conformance matter: there is no
+	                  framebuffer-to-texture blit in the backend or the command list
+	                  to drive instead, because the display target is linear raster
+	                  while a texture is tiled, so a GPU path needs a tiling
+	                  conversion that does not exist here.
+		
+	                  gluQuadricDrawStyle is read. GLU_POINT, GLU_LINE and
+	                  GLU_SILHOUETTE draw points, a wireframe and an outline on all
+	                  three quadrics, where every style used to render as solid
+	                  GLU_FILL with no error of any kind. Unblocked by item 16: the two
+	                  line styles had nowhere to go until glPolygonMode learned to draw
+	                  boundary edges and points on 1 October. Taken from GLU's own
+	                  source -- quad.c:308-417 cone, :580-687 disc, :1031-1151 sphere --
+	                  and three things only reading it reveals. GLU_LINE FALLS THROUGH
+	                  into GLU_SILHOUETTE for the cone, so a cone wireframe is the
+	                  interior rings plus the outline, while the sphere puts both labels
+	                  on one block and the figures are identical, a sphere having no
+	                  boundary to outline. GLU wraps each GLU_POINT grid in a SINGLE
+	                  glBegin, split per row here to stay inside the vertex buffer,
+	                  which is free for points but must not be done to the line strips,
+	                  where a cut drops the joining segment. And THE WIRE STYLES MAKE
+	                  stacks AND loops BLOCK LENGTHS where GLU_FILL spends them on the
+	                  number of blocks, so both are now clamped like slices -- the one
+	                  thing this row did not mention and the demo's cell 9 exists to
+	                  prove. An unrecognised style is refused and not stored, GLU's own
+	                  behaviour minus a report it has no channel for. Two of GLU's disc
+	                  branches cannot fire here at all, both testing gluPartialDisk
+	                  state this driver does not implement, and that is recorded rather
+	                  than left looking like dead code.
+		
+	1.09 (20261001) - 5 AREAS, one revision for the day.
+
+	                  glPolygonMode DRAWS. Both arguments are validated, a mode
+	                  is kept per face and the query answers with two values;
+	                  GL_LINE draws a polygon's boundary edges and GL_POINT its
+	                  boundary vertices, with facing applied to each. The edges
+	                  a triangulation invents are left out, so a quad, strip,
+	                  fan or GL_POLYGON shows its perimeter and not its
+	                  diagonal. GL_POINT and GL_LINE are nameable from
+	                  mgl/gl.h, which they were not before.
+	                  The clear colour starts at (0,0,0,0), the value GL 1.1
+	                  table 6.5 specifies; it had been opaque white, which any
+	                  application clearing before its first glClearColor
+	                  inherited.
+	                  glAreTexturesResident has an entry, bringing the document
+	                  to 206.
+
+	                  glLineWidth and glPointSize apply PER DRAW. They were
+	                  latched once per render pass, so a size set between two
+	                  draws of one pass was silently ignored.
+	                  glPointSize refuses a size of zero or less with
+	                  GL_INVALID_VALUE, which glLineWidth always did and its
+	                  sibling never had, and the size is queryable as
+	                  GL_POINT_SIZE.
+
+	                  MGLResizeContext RETURNS GLboolean. It discarded the
+	                  reopen's result, so a failed resize left the context with
+	                  no screen while the call looked like it had worked and the
+	                  only symptom was that drawing stopped. It also sets the
+	                  viewport and depth range to the new size now, as
+	                  MGLCreateContext does after its own open, and refuses a
+	                  width or height of zero or less with GL_INVALID_VALUE.
+
+	                  MGLSetZOffset's units documented rather than changed.
+	                  Its scale is CALIBRATED against demos/depth_offset_verify,
+	                  which sweeps glPolygonOffset at -1000/-10/-2 beside
+	                  mglSetZOffset(-0.0009): -2.0 is the smallest magnitude that
+	                  wins a depth tie on this hardware, and -0.0009 is mapped
+	                  onto it. The dimensional conversion of that same number is
+	                  ~7500x larger and peels surfaces apart, so it is a knob and
+	                  not a delta you compute. Corrected with it: enabling both
+	                  MGL_Z_OFFSET and GL_POLYGON_OFFSET_FILL does NOT mean "last
+	                  writer wins" -- glPolygonOffset takes precedence outright.
+
+	                  MGLTerm closes only the library bases MGLInit opened. It
+	                  closed and NULLed all four unconditionally, and in a static
+	                  link those are the same globals the host's own proto/*.h
+	                  inlines dereference -- so a host that had opened
+	                  intuition.library for its own window found IntuitionBase
+	                  NULL afterwards and its next CloseWindow went through a
+	                  null pointer. MGLInit now opens each only if it is still
+	                  NULL.
+
+	1.04 (20260930) - glScissor refuses a negative width or height with
+	                  GL_INVALID_VALUE rather than casting it to a huge
+	                  rectangle, which had turned a caller's mistake into
+	                  scissoring switched off. glTexImage2D checks level,
+	                  border and size against GL 1.1 3.8.1, and reports
+	                  GL_OUT_OF_MEMORY when the allocation fails instead of
+	                  leaving a name with no texture behind it.
+	1.03 (20260929) - minigl.library 28.2. The vertex inlines bound-check the
+	                  vertex buffer, so a glBegin block longer than the buffer
+	                  is refused with GL_OUT_OF_MEMORY instead of writing past
+	                  the allocation.
+	1.02 (20260928) - 2 AREAS, one revision for the day.
+
+	                  minigl.library 28.1. NEW: glNormalPointer and
+	                  GL_NORMAL_ARRAY, the 201st entry point, which lets an
+	                  array draw carry a per-vertex normal instead of pinning
+	                  every vertex to the current one.
+	                  Behaviour changes since 1.00, recorded here rather than
+	                  in the affected NOTES, which describe only the current
+	                  state: glEnable(GL_DEPTH_WRITEMASK) writes the field the
+	                  draw path reads; IDCMP_RAWKEY is dispatched, so an
+	                  MGLSpecialFunc handler is called; a middle-button release
+	                  clears its own bit rather than the other two; glDrawBuffer
+	                  validates and stores; glTexEnvi validates target and
+	                  pname; glGetString answers an unknown name with NULL and
+	                  GL_INVALID_ENUM.
+
+	                  glGetError answers with OpenGL's own error values --
+	                  GL_INVALID_ENUM is 0x0500, not the auto-numbered 0x58 --
+	                  without renumbering any other token. glBindTexture creates
+	                  the texture object on first bind, and glTexImage2D no longer
+	                  reapplies defaults over it. MGLDeleteContext and MGLTerm
+	                  clear the current-context pointer. glArrayElement keeps all
+	                  32 bits of its index, which required every library client
+	                  calling it to be rebuilt.
+	                  glDrawBuffer and glReadBuffer accept the BACK names when
+	                  the application asked mglChooseNumberOfBuffers for two or
+	                  more buffers, even though the request is delivered as
+	                  one. Refusing them contradicted a request the library
+	                  had already accepted, and it stopped Heretic II from
+	                  starting: it asks for two buffers, draws to GL_BACK and
+	                  asserts that no GL error is set.
+
+	1.00 (20260927) - Rewritten for MiniGLV3D and minigl.library 28.0. All 200
+	                  dispatch entry points documented, grouped MGL / GL / GLU /
+	                  GLUT, each with what it does NOT do against GL 1.1.
+	0.03 (20000622) - Added SpecialFunc/ChoosePixelDepth/ChooseTextureBufferSize
+	                  all from header and source files
+	0.02 (20000604) - Added mgl.lib/mglChooseNumberOfBuffers from warp.c code
+	0.01 (20000604) - Setup from Basic documentation
+
+

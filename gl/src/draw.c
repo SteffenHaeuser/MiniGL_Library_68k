@@ -123,7 +123,7 @@ static inline void d_FrameBegin(GLcontext context)
 		gl_FrameBegin(context);
 }
 
-/* From an earlier library by the same author, duplicated per this file's own
+/* From the author's earlier rpiv3d.library, duplicated per this file's own
  * header comment */
 static v3d_u64 byteswap64(v3d_u64 x)
 {
@@ -745,6 +745,8 @@ static const UBYTE g_shader_variant[V3D_MAX_SHADER_VARIANTS] =
 	V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_COLORMOD_ENVBLEND,       /*  92 */
 	V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_SMOOTH_ENVADD,           /*  93 */
 	V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_SMOOTH_ENVBLEND,         /*  94 */
+	V3D_SHADER_VARIANT_VERTEX_BESWAP,                             /*  95 */
+	V3D_SHADER_VARIANT_COORDINATE_BESWAP,                         /*  96 */
 };
 
 static ULONG g_shader_offset[V3D_MAX_SHADER_VARIANTS];   /* byte offset of each shader */
@@ -1304,6 +1306,14 @@ static void gl_EmitCullBlendState(GLcontext context, GLboolean smooth, GLboolean
  * clip-space draw packs 3 components, so the identity matrix leaves w at 1
  * and the vertex's real .bw is not used.
  */
+/* Draws per FRAGMENT shader slot, so a run says which shaders a game runs
+ * rather than leaving it to inference from the hot-shader counters. Read and
+ * cleared by the frame profiler. Guarded with its increment -- ungated it is
+ * half a kilobyte of BSS in the resident library that nothing ever reads. */
+#ifndef MGLV3D_NO_FRAME_CENSUS
+ULONG g_mglv3d_frag_shader_draws[128];
+#endif
+
 int g_mglv3d_frame_prim_calls = 0;
 int g_mglv3d_frame_prim_verts = 0;
 int g_mglv3d_frame_prim_maxcount = 0;
@@ -1587,7 +1597,7 @@ static inline void d_PackPos3(FLOAT* p, const MGLVertex* v)
  * SLOT 0 IS NOT A FALLBACK, IT IS THE CURRENT NORMAL. GLBegin copies the last
  * pushed normal down into slot 0 and then rewinds the pointer to 0
  * (vertexbuffer_min.c), so a glNormal3f issued BEFORE glBegin -- which is how
- * nearly every application and every scene in a client application does it -- lives in
+ * nearly every application and every scene in glxsglut does it -- lives in
  * slot 0 with the pointer at 0. Substituting a constant there instead of
  * reading it discards that normal and shades the whole object with (0,0,1).
  * It is the same rule GL_CURRENT_NORMAL answers with (others.c).
@@ -1672,11 +1682,105 @@ static inline void d_PackTextured(FLOAT* t, const MGLVertex* v)
 	swap_float32_into(&t[1], v->v.v0);
 }
 
-/* Set by vertexarray.c/vertexelements.c around a d_Draw* call that draws only
- * vertices their gathers have just written from a position array of fewer
- * than 4 components. Those gathers store w = q = 1.0f, so the real-w scan in
- * gl_EmitPrimitiveV3DEx would find nothing. */
-int g_mglv3d_vb_affine = 0;
+/* Set by vertexarray.c/vertexelements.c around a d_Draw* call, saying where
+ * gl_EmitPrimitiveV3DEx gets its real-w answer: 0 -- not an array draw, so
+ * read context->VBRealW, which GLVertex4f maintains; 1 -- the gather stored
+ * w = q = 1.0f for every vertex, so there is no real w; 2 -- a 4-component
+ * position array, where only d_HasRealW below can tell. Both gatherers store
+ * q = 1.0f either way, so the position's component count alone picks 1 or 2. */
+int g_mglv3d_vb_gather = 0;
+
+/* Non-zero for a draw whose attribute records read the app's arrays
+ * directly, set around the call by the same bracket that sets
+ * g_mglv3d_vb_gather (vertexelements.c) and 0 everywhere else. The
+ * caller owns the array-side half of the decision; the GL-state half
+ * is ANDed in at the emitter. */
+int g_mglv3d_direct = 0;
+
+/* The draw's index bias, set beside g_mglv3d_direct. A record pointing at the
+ * app's array is based at the array's element 0, while the driver's packed
+ * buffers are based at the lock (or chunk) start, and ONE index bias serves
+ * every record in a draw -- so the client address is offset by this instead. */
+int g_mglv3d_direct_base = 0;
+
+/* Non-zero to serve a direct draw with the byte-order-swapping shader pair
+ * instead of the ordinary one, so the records may point at 68k-native vertex
+ * data. It changes who swaps, not whether: the shader reverses each VPM input
+ * (v3d_assembler.c, g_vertex_shader_beswap_assembly) in place of the CPU
+ * swapping every float into a packed buffer.
+ *
+ * Only ONE shape has the pair so far -- plain textured flat, code slot 0 --
+ * so the emitter admits it for that shape alone and every other draw is
+ * unaffected. 0 leaves the whole driver on its ordinary path. */
+int g_mglv3d_beswap = 0;
+
+/* Can the emitter serve this draw's shape with records that read the app's own
+ * arrays? Asked from vertexelements.c BEFORE the gather this allows it to skip.
+ *
+ * A SKIPPED GATHER CANNOT BE RECOVERED. If this says yes and
+ * gl_EmitPrimitiveV3DEx then declines, the emitter packs from a vertex buffer
+ * nobody filled. So every test here is on RAW state and is stricter than or
+ * equal to the emitter's predicate, and the emitter adds nothing of its own.
+ * Lighting ENABLED refuses outright although `lit` collapses to GL_FALSE for a
+ * few shapes: gathering a draw that did not need it costs time, not gathering
+ * one that did costs the frame.
+ *
+ * The emitter's two remaining terms are structural here rather than tested --
+ * mglv3d_direct_arrays requires a 3-component position, which forces
+ * g_mglv3d_vb_gather to 1 so d_HasRealW never runs and needs_real_w stays
+ * GL_FALSE; and d_DrawTrianglesLocked passes use_clip_space=GL_FALSE. */
+int mglv3d_direct_shape(GLcontext context)
+{
+	volatile v_TexMatrix texmat;
+	V3DTexture* t0;
+	GLboolean textured, smooth;
+
+	if (context->Lighting_State)
+		return 0;
+
+	/* bound_tex, including the incomplete-texture rule: glBindTexture creates
+	 * the object on first bind, so one can exist with no level 0 (GL 1.1
+	 * 3.8.8) and GL does not texture from it. */
+	t0 = (context->Texture2D_State[0] == GL_TRUE)
+	     ? context->textureObjects[context->CurrentBinding] : NULL;
+	if (t0 != NULL && t0->width == 0)
+		t0 = NULL;
+	textured = (t0 != NULL) ? GL_TRUE : GL_FALSE;
+	smooth   = (context->ShadeModel == GL_SMOOTH) ? GL_TRUE : GL_FALSE;
+
+	/* Neither texcoords nor a colour: no attr1 for a record to describe. */
+	if (!textured && !smooth)
+		return 0;
+
+	if (textured)
+	{
+		V3DTexture* t1 = (context->Texture2D_State[1] == GL_TRUE)
+		                 ? context->textureObjects[context->VirtualBinding] : NULL;
+
+		if (t1 != NULL && t1->width == 0)
+			t1 = NULL;
+		if (t1 != NULL)
+			return 0;	/* multitexture takes packed buffers and its own shaders */
+
+		/* GL_REPLACE and GL_DECAL want a constant white primary colour, which
+		 * no array holds -- the hardware's answer is a stride-0 record, not
+		 * this path. */
+		if (context->TexEnv[0] == GL_REPLACE || context->TexEnv[0] == GL_DECAL)
+			return 0;
+		if (!(context->ClientState & GLCS_TEXTURE))
+			return 0;
+	}
+	/* GL_COLOR_ARRAY disabled is NOT a refusal: GL gives every vertex the
+	 * current colour, and a stride-0 record delivers exactly that from four
+	 * bytes. See const_color in gl_EmitPrimitiveV3DEx. */
+
+	/* A texture matrix transforms s,t per vertex; a record points at the
+	 * untransformed array. Last because it is the costliest test. */
+	if (v_TexMatrixActive(context, &texmat))
+		return 0;
+
+	return 1;
+}
 
 /* The real-w scan on bit patterns: 1.0f is 0x3F800000 and nothing else, and a
  * NaN differs from it either way, so this is `w != 1.0f || q != 1.0f`
@@ -1742,6 +1846,18 @@ static int s_lit_excl_said;
  * carries NO colour one. It is the tenth bit and it is not a refinement of
  * `smooth` -- see the varying count below for why it must not be keyed on it. */
 #define D_SR_LIT              0x200UL
+
+/* MGL_ARRAY_TRANSFORMATIONS off: every attribute has its OWN record pointing
+ * into the app's array, and the addresses and strides are patched in per draw.
+ * Position 0-2, s,t 3-4, r,g,b,a 5-8 -- the same VPM words the fused shapes
+ * produce, so the shaders are untouched. */
+#define D_SR_DIRECT           0x800UL
+
+/* The direct records read 68k-native data and the byteswap shader pair
+ * reverses it, so position and s,t go in as INT with read_as_int_uint set --
+ * raw words, no conversion on the way through the fetcher. Part of the shape
+ * because it changes the record template, which is cached on shape alone. */
+#define D_SR_BESWAP           0x1000UL
 
 /* The lit uniform tail, read in this order by the lit vertex shaders; the
  * stream is positional so the order is the contract, not a convention:
@@ -1933,7 +2049,11 @@ static __attribute__((noinline)) void d_BuildShaderRecord(V3DContext* backend, v
 	 * from g_shader_offset below rather than slot * 1024. Must
 	 * agree with posbuf's own 4-component widening below, since the
 	 * coordinate and vertex shaders consume the same attribute records. */
-	shader->coordinate_shader_code_address_rshift_3 = (ULONG)((ULONG)backend->shader_code_mem.hostptr + g_shader_offset[needs_real_w ? 13 : 1]) >> 3;
+	/* THE BINNING PASS NEEDS THE SWAP TOO. It reads position from the same
+	 * record, so a beswap draw pairs with slot 96 or the primitive is binned
+	 * from reversed coordinates. needs_real_w stays the outer test: it is
+	 * never set for a beswap draw, so no existing arm moves. */
+	shader->coordinate_shader_code_address_rshift_3 = (ULONG)((ULONG)backend->shader_code_mem.hostptr + g_shader_offset[needs_real_w ? 13 : ((shape & D_SR_BESWAP) ? 96 : 1)]) >> 3;
 	shader->coordinate_shader_uniforms_address = LE32(unif_coord_address);
 	shader->coordinate_shader_4_way_threadable = TRUE;
 	shader->coordinate_shader_start_in_final_thread_section = TRUE;
@@ -1949,6 +2069,67 @@ static __attribute__((noinline)) void d_BuildShaderRecord(V3DContext* backend, v
 	attrs.capacity   = 4 * sizeof(v3d_gl_shader_state_attribute_record);
 	attrs.overflowed = 0;
 	backend->current_buf = &attrs;
+
+	/* Direct fetch: one record per attribute, NULL addresses because the caller
+	 * patches them in at rec[9], rec[13] and rec[17]. The ADDRESS is the only
+	 * field patched -- the stride and maximum_index below are what every direct
+	 * draw of this shape gets, since the template is cached on `shape` alone.
+	 * The predicate that sets D_SR_DIRECT admits exactly three shapes:
+	 * textured+smooth, textured, smooth. */
+	/* Direct: one record per attribute instead of the fused (s,t,r,g)+(b,a)
+	 * pair. The VPM advances by number_of_values_read_by_vertex_shader (Mesa's
+	 * nir_to_vir.c: index += vattr_sizes[i]), so 3,2,4 puts s,t at words 3-4
+	 * and r,g,b,a at 5-8 -- exactly where the shaders read them
+	 * (g_vertex_shader_smooth_textured_assembly: rf11,3 rf12,4 rf14,5 .. rf17,8).
+	 *
+	 * vec_size is the SOURCE width: VEC_2 over a 2-float texcoord buffer and
+	 * VEC_4 over a 4-float colour buffer. attr1 is the texcoord when textured,
+	 * otherwise the colour, otherwise two zeros -- never a filler in front of
+	 * the colour, which would move it off those words. */
+	if (shape & D_SR_DIRECT)
+	{
+		/* INT + read_as_int_uint for the byteswap pair: the fetcher hands the
+		 * shader the 32 bits as they lie in the app's array and the shader
+		 * reverses them. Only the float attributes take it -- the colour
+		 * record below is four bytes, and a byte has no byte order. */
+		const UBYTE braw  = (shape & D_SR_BESWAP) ? TRUE : FALSE;
+		const UBYTE btype = (shape & D_SR_BESWAP) ? v3d_ATTRIBUTE_INT
+		                                          : v3d_ATTRIBUTE_FLOAT;
+
+		glShaderStateAttributeRecord(backend, NULL, braw, FALSE, FALSE, v3d_VEC_3,
+		                              btype, 3, 3, 0,
+		                              0, 0xFFFFFF);
+		/* vec_size stays v3d_VEC_4 whatever the component count -- the count
+		 * is carried by number_of_values_read_by_vertex_shader, which is how
+		 * every record in this driver is declared. */
+		/* THE COLOUR RECORD READS THE APP'S ARRAY. Four unsigned bytes with
+		 * normalized_int_type set: the hardware scales 0..255 to 0.0..1.0 and
+		 * delivers four VPM words, which is what the shaders already expect at
+		 * words 5-8. Bytes have no byte order, so no copy and no swap.
+		 * Its stride is the app's vertex stride, which is per-DRAW while this
+		 * template is cached per SHAPE -- so it goes in as zero and the caller
+		 * patches it, as it does the address.
+		 * s,t is still packed by the driver and keeps the float record. */
+		if (textured && (shape & D_SR_SMOOTH))
+		{
+			glShaderStateAttributeRecord(backend, NULL, FALSE, FALSE, FALSE, v3d_VEC_2,
+			                              v3d_ATTRIBUTE_FLOAT, 2, 0, 0,
+			                              0, 0xFFFFFF);
+			glShaderStateAttributeRecord(backend, NULL, FALSE, TRUE, FALSE, v3d_VEC_4,
+			                              v3d_ATTRIBUTE_BYTE, 4, 0, 0,
+			                              0, 0xFFFFFF);
+		}
+		else if (textured)
+			glShaderStateAttributeRecord(backend, NULL, braw, FALSE, FALSE, v3d_VEC_4,
+			                              btype, 2, 0, 0,
+			                              0, 0xFFFFFF);
+		else
+			glShaderStateAttributeRecord(backend, NULL, FALSE, TRUE, FALSE, v3d_VEC_4,
+			                              v3d_ATTRIBUTE_BYTE, 4, 0, 0,
+			                              0, 0xFFFFFF);
+		backend->current_buf = saved_buf;
+		return;
+	}
 
 	/* needs_real_w declares posbuf as a real 4-component record (x,y,z,w)
 	 * instead of 3 -- both novrbvs/novrbcs (values read by vertex/coordinate
@@ -2305,6 +2486,9 @@ static void gl_EmitPrimitiveV3DEx(GLcontext context, int* indices, int count, UB
 	UWORD* idxbuf = NULL;
 	ULONG idxbytes = 0;
 	GLboolean pos_cached = GL_FALSE;
+	GLboolean const_color = GL_FALSE;
+	GLboolean direct = GL_FALSE;
+	GLboolean beswap = GL_FALSE;
 
 	/* Once any earlier draw this frame has marked it corrupted (a state_buf
 	 * grow mid-sequence -- see the check further down in this same
@@ -2317,10 +2501,18 @@ static void gl_EmitPrimitiveV3DEx(GLcontext context, int* indices, int count, UB
 	if (backend->frame_corrupted)
 		return;
 
+	/* OFF IN THE RESIDENT LIBRARY. These four are in neither minigl.fd nor any
+	 * client header, so nothing linked against minigl.library can read them,
+	 * and every game on it would pay four per-draw updates for numbers no
+	 * client of it can see. build_lib_gcc_nolog.sh -- the archive that library
+	 * links -- passes the flag; every other build keeps the census, which the
+	 * demos link gl/src directly to read. */
+#ifndef MGLV3D_NO_FRAME_CENSUS
 	g_mglv3d_frame_prim_calls++;
 	g_mglv3d_frame_prim_verts += count;
 	if (count > g_mglv3d_frame_prim_maxcount) g_mglv3d_frame_prim_maxcount = count;
 	if (primType < 8) g_mglv3d_frame_prim_types_seen |= (1 << primType);
+#endif
 	ULONG default_attr_values_address;
 	FLOAT* posbuf;
 	/* Lit draws only: the object-space normal, fused onto the end of the posbuf
@@ -2627,9 +2819,11 @@ static void gl_EmitPrimitiveV3DEx(GLcontext context, int* indices, int count, UB
 	draw_has_real_w = GL_FALSE;
 	if ((combined || smooth_alphatest) && !use_clip_space)
 	{
-		/* Vertices an array gather has just written from a position of fewer
-		 * than 4 components all hold w = q = 1.0f (g_mglv3d_vb_affine). */
-		if (!g_mglv3d_vb_affine)
+		/* One of three answers, and a scan only where a 4-component position
+		 * array leaves no other way -- see g_mglv3d_vb_gather above. */
+		if (g_mglv3d_vb_gather == 0)
+			draw_has_real_w = context->VBRealW;
+		else if (g_mglv3d_vb_gather == 2)
 			draw_has_real_w = d_HasRealW(vb, indices, count, seq);
 	}
 	/* `smooth_alphatest` belongs here alongside `combined` because it is a
@@ -2852,10 +3046,10 @@ static void gl_EmitPrimitiveV3DEx(GLcontext context, int* indices, int count, UB
 	 * into the plain lit shaders. */
 	colormaterial = (lit && context->ColorMaterial_State) ? GL_TRUE : GL_FALSE;
 
-	if (context->Lighting_State && !lit && !s_lit_excl_said)
+	if (!s_lit_excl_said && context->Lighting_State && !lit)
 	{
 		s_lit_excl_said = 1;
-		E(("gl_EmitPrimitiveV3DEx: lighting is on but this draw renders UNLIT -- no "
+		D(("gl_EmitPrimitiveV3DEx: lighting is on but this draw renders UNLIT -- no "
 		   "lit variant exists for its shape. multitextured=%ld env=%ld fog=%ld "
 		   "clip_space=%ld. Said once per run.\n",
 		   (LONG)multitextured, (LONG)multitex_env, (LONG)fog,
@@ -2878,6 +3072,85 @@ static void gl_EmitPrimitiveV3DEx(GLcontext context, int* indices, int count, UB
 	 * word for word. */
 	lit_alphatest = (lit && context->backend.alpha_test_enable == GL_TRUE &&
 	                 context->backend.alpha_func != V3D_ALPHAFUNC_ALWAYS) ? GL_TRUE : GL_FALSE;
+
+	/* Unit 0's environment, read from the UNIT and not from the bound texture:
+	 * GL 1.1 3.8.9 makes it unit state, so binding a different texture must not
+	 * change it. bound_tex is still tested because the environment only applies
+	 * when there is a texture to apply it to.
+	 *
+	 * ONE SWITCH, ONE READ, AND NOTHING ON THE COMMON PATH. GL_MODULATE lands in
+	 * `default` and costs a single jump; the shape test that GL_ADD and GL_BLEND
+	 * need is computed inside their own arm, where it is the only place it is
+	 * read. Per-draw dispatch terms are measurable fps on this renderer, and
+	 * every draw in every game arrives here with GL_MODULATE.
+	 *
+	 * GL_REPLACE and GL_DECAL need no shader: white as the primary colour makes
+	 * the modulate the textured shaders already compute into the identity.
+	 * GL_ADD and GL_BLEND are different arithmetic and have their own, for the
+	 * two base shapes only -- `combined` and the terminal flat-textured case.
+	 * Fog, alpha test, lighting, smooth points and multitexture each dispatch
+	 * into a family with no GL_ADD or GL_BLEND member, so such a draw renders
+	 * GL_MODULATE and says so once per run. */
+	replace_white = GL_FALSE;
+	env_add       = GL_FALSE;
+	env_blend     = GL_FALSE;
+	if (bound_tex)
+	{
+		GLenum e0 = context->TexEnv[0];
+
+		switch (e0)
+		{
+			case GL_REPLACE:
+			case GL_DECAL:
+				replace_white = GL_TRUE;
+				break;
+
+			case GL_ADD:
+			case GL_BLEND:
+				if (!fog && !alphatest && !smooth_alphatest && !lit
+				    && !smooth_point && !multitextured)
+				{
+					if (e0 == GL_ADD) env_add   = GL_TRUE;
+					else              env_blend = GL_TRUE;
+				}
+				else if (!s_texenv_excl_said)
+				{
+					s_texenv_excl_said = 1;
+					D(("gl_EmitPrimitiveV3DEx: texture environment %s renders as GL_MODULATE -- "
+					   "no variant exists for this shape. fog=%ld alphatest=%ld lit=%ld "
+					   "point=%ld multitextured=%ld. Said once per run.\n",
+					   (e0 == GL_ADD) ? "GL_ADD" : "GL_BLEND",
+					   (LONG)fog, (LONG)(alphatest || smooth_alphatest), (LONG)lit,
+					   (LONG)smooth_point, (LONG)multitextured));
+				}
+				break;
+
+			default:
+				break;
+		}
+	}
+
+	/* One test for the whole draw. Nothing below reads texmat unless this is
+	 * non-zero, so the coefficients it leaves behind for an identity matrix are
+	 * never used. */
+	texmat_on = v_TexMatrixActive(context, &texmat);
+
+	/* MUST be settled here, ahead of the claim chain and the pack chain --
+	 * both branch on it. Computed after them, the buffers come out FUSED while
+	 * the records describe the SPLIT, and the colour record reads past the
+	 * colour. */
+	/* THE SHAPE WAS DECIDED IN vertexelements.c, by mglv3d_direct_shape, before
+	 * the gather it skipped -- so NOTHING MAY BE ADDED HERE. A condition this
+	 * side knows and that side does not would decline a draw whose vertices
+	 * were never gathered, and the pack would run on whatever the previous draw
+	 * left behind. The two terms kept are the ones that side cannot see, and
+	 * both are structurally GL_FALSE on this path (see mglv3d_direct_shape). */
+	direct = (g_mglv3d_direct != 0) && !needs_real_w && !use_clip_space;
+	/* No colour array on a smooth draw: every vertex takes the CURRENT colour
+	 * (GL 1.1 2.7), which the colour record delivers from one constant read at
+	 * stride 0 rather than from an array that does not exist. */
+	const_color = direct && smooth && !(context->ClientState & GLCS_COLOR);
+
 	if (lit_alphatest)
 	switch (context->backend.alpha_func)
 	{
@@ -2954,11 +3227,23 @@ static void gl_EmitPrimitiveV3DEx(GLcontext context, int* indices, int count, UB
 	 * A LIT DRAW IS EXCLUDED, and not for tidiness. normbuf is fused into the
 	 * posbuf claim below, so reusing a cached posbuf would also reuse whatever
 	 * normals sat behind it -- and this cache's key has no normal term at all,
-	 * while g_mglv3d_lock_epoch is bumped only by lock/unlock and position-array
-	 * changes, never by glNormal3f. A lit object would then be shaded by the
+	 * while g_mglv3d_lock_epoch is bumped only by lock/unlock, position-array
+	 * changes and each gather of a chunked locked draw (vertexelements.c),
+	 * never by glNormal3f. A lit object would then be shaded by the
 	 * previous draw's normals, which reads as lighting that does not follow the
 	 * geometry. */
-	if (ix != NULL && !needs_real_w && !use_clip_space && !lit &&
+	if (direct)
+	{
+		/* The position record reads the app's array, offset so its element 0 is
+		 * the packed buffers' element 0. pos_cached suppresses BOTH the pack
+		 * below and the s_lockpos write: caching a CLIENT pointer there would
+		 * let a later fused draw of the same lock pack the driver's floats over
+		 * the application's own vertex data. */
+		posbuf = (FLOAT*)(context->ArrayPointer.verts +
+		                  (g_mglv3d_direct_base * context->ArrayPointer.vertexstride));
+		pos_cached = GL_TRUE;
+	}
+	else if (ix != NULL && !needs_real_w && !use_clip_space && !lit &&
 	    s_lockpos.buf != NULL &&
 	    s_lockpos.epoch == g_mglv3d_lock_epoch &&
 	    s_lockpos.gen == g_v3d_cl_generation &&
@@ -3230,7 +3515,43 @@ static void gl_EmitPrimitiveV3DEx(GLcontext context, int* indices, int count, UB
 	 * single-claim rule the comment above insists on is satisfied trivially:
 	 * there is only ever one claim in flight for the normal, the fused one.
 	 */
-	if (lit && !textured)
+	if (direct)
+	{
+		/* NOTHING IS CLAIMED AND NOTHING IS PACKED. Every record reads the app's
+		 * own array, each offset so its element 0 is the index bias's element.
+		 * These pointers must never be written through -- they are the
+		 * application's memory. mglv3d_direct_arrays has already refused any
+		 * format the records cannot describe. */
+		const MGLAPointer* ap = &context->ArrayPointer;
+		ULONG base = (ULONG)g_mglv3d_direct_base;
+		FLOAT* cols;
+
+		if (const_color)
+		{
+			/* backend.fixed_color is packed A<<24|B<<16|G<<8|R, so LE32 of it
+			 * lies in memory as R,G,B,A -- the byte order the colour record
+			 * already reads. Four bytes, read by every index at stride 0.
+			 *
+			 * Claiming here is safe where the single-claim rule warns against
+			 * it: on this path posbuf and texbuf are the app's own arrays, so a
+			 * grow cannot strand them, and the index buffer's own grow check is
+			 * taken after this point. */
+			ULONG* k = (ULONG*)v3d_cl_claim_fast(&context->device, sm, sb,
+			                                      sizeof(ULONG), &backend->frame);
+
+			if (k != NULL)
+				*k = LE32(backend->fixed_color);
+			cols = (FLOAT*)k;
+		}
+		else
+			cols = (FLOAT*)(ap->colors + (base * ap->colorstride));
+
+		texbuf  = textured
+		        ? (FLOAT*)(ap->texcoords + (base * ap->texcoordstride))
+		        : cols;
+		texbuf2 = (textured && smooth) ? cols : NULL;
+	}
+	else if (lit && !textured)
 	{
 		texbuf  = normbuf;
 		/* The colour rides texbuf2 here, which this shape otherwise leaves
@@ -3273,86 +3594,30 @@ static void gl_EmitPrimitiveV3DEx(GLcontext context, int* indices, int count, UB
 	 * replace, with no new shader variant. GL_DECAL takes the same
 	 * white-multiply path; it is identical to REPLACE for a texture with no
 	 * alpha channel. */
-	/* Unit 0's environment, read from the UNIT and not from the bound texture:
-	 * GL 1.1 3.8.9 makes it unit state, so binding a different texture must not
-	 * change it. bound_tex is still tested because the environment only applies
-	 * when there is a texture to apply it to.
-	 *
-	 * ONE SWITCH, ONE READ, AND NOTHING ON THE COMMON PATH. GL_MODULATE lands in
-	 * `default` and costs a single jump; the shape test that GL_ADD and GL_BLEND
-	 * need is computed inside their own arm, where it is the only place it is
-	 * read. Per-draw dispatch terms are measurable fps on this renderer, and
-	 * every draw in every game arrives here with GL_MODULATE.
-	 *
-	 * GL_REPLACE and GL_DECAL need no shader: white as the primary colour makes
-	 * the modulate the textured shaders already compute into the identity.
-	 * GL_ADD and GL_BLEND are different arithmetic and have their own, for the
-	 * two base shapes only -- `combined` and the terminal flat-textured case.
-	 * Fog, alpha test, lighting, smooth points and multitexture each dispatch
-	 * into a family with no GL_ADD or GL_BLEND member, so such a draw renders
-	 * GL_MODULATE and says so once per run. */
-	replace_white = GL_FALSE;
-	env_add       = GL_FALSE;
-	env_blend     = GL_FALSE;
-	if (bound_tex)
-	{
-		GLenum e0 = context->TexEnv[0];
-
-		switch (e0)
-		{
-			case GL_REPLACE:
-			case GL_DECAL:
-				replace_white = GL_TRUE;
-				break;
-
-			case GL_ADD:
-			case GL_BLEND:
-				if (!fog && !alphatest && !smooth_alphatest && !lit
-				    && !smooth_point && !multitextured)
-				{
-					if (e0 == GL_ADD) env_add   = GL_TRUE;
-					else              env_blend = GL_TRUE;
-				}
-				else if (!s_texenv_excl_said)
-				{
-					s_texenv_excl_said = 1;
-					E(("gl_EmitPrimitiveV3DEx: texture environment %s renders as GL_MODULATE -- "
-					   "no variant exists for this shape. fog=%ld alphatest=%ld lit=%ld "
-					   "point=%ld multitextured=%ld. Said once per run.\n",
-					   (e0 == GL_ADD) ? "GL_ADD" : "GL_BLEND",
-					   (LONG)fog, (LONG)(alphatest || smooth_alphatest), (LONG)lit,
-					   (LONG)smooth_point, (LONG)multitextured));
-				}
-				break;
-
-			default:
-				break;
-		}
-	}
-
-	/* One test for the whole draw. Nothing below reads texmat unless this is
-	 * non-zero, so the coefficients it leaves behind for an identity matrix are
-	 * never used. */
-	texmat_on = v_TexMatrixActive(context, &texmat);
-
 	/* Every predicate below is constant for the draw, so the shape is chosen
 	 * once and each shape has its own loop. The per-vertex chain at the end
 	 * is kept for texture-matrix draws (their volatile coefficients stay in
 	 * that loop), and it is the reference for what each loop writes. */
+	if (direct)
+	{
+		/* This arm exists to guarantee no LATER arm runs: posbuf, texbuf and
+		 * texbuf2 are the application's own arrays here, and `combined` would
+		 * write the driver's floats over application memory. */
+	}
 	/*
-	 * THE LIT ARM MUST COME FIRST, and this is the one place in the whole lit
-	 * path where getting the order wrong is silently destructive rather than
-	 * merely wrong: for a lit untextured draw texbuf IS normbuf, so any arm below
-	 * that packs a colour into texbuf would overwrite the normals with colours.
-	 * The geometry would still draw, lit by whatever the colour bytes happen to
-	 * mean as a direction.
+	 * THE LIT ARM MUST COME BEFORE EVERY COLOUR ARM, and this is the one place
+	 * in the whole lit path where getting the order wrong is silently
+	 * destructive rather than merely wrong: for a lit untextured draw texbuf IS
+	 * normbuf, so any arm below that packs a colour into texbuf would overwrite
+	 * the normals with colours. The geometry would still draw, lit by whatever
+	 * the colour bytes happen to mean as a direction.
 	 *
 	 * texmat_on is honoured here too: a lit draw with a texture matrix active
 	 * still needs its s,t transformed, so it falls through to the generic
 	 * per-vertex chain at the end -- which is why the lit predicate does NOT
 	 * exclude texmat_on, but this fast arm does.
 	 */
-	if (!texmat_on && lit)
+	else if (!texmat_on && lit)
 	{
 		FLOAT* n = normbuf;
 		FLOAT* t = texbuf;
@@ -3623,7 +3888,7 @@ static void gl_EmitPrimitiveV3DEx(GLcontext context, int* indices, int count, UB
 		                                   idxbytes, &backend->frame);
 		if (sb->capacity != cap_before)
 		{
-			E(("gl_EmitPrimitiveV3D: state_buf grew while claiming the index buffer -- marking frame corrupted, dropping\n"));
+			E_FEW(("gl_EmitPrimitiveV3D: state_buf grew while claiming the index buffer -- marking frame corrupted, dropping\n"));
 			backend->frame_corrupted = TRUE;
 			return;
 		}
@@ -4310,6 +4575,14 @@ static void gl_EmitPrimitiveV3DEx(GLcontext context, int* indices, int count, UB
 	                  ((clipspace_combined || real_w_combined) ? 14 :
 	                   (clipspace_multitextured ? 15 :
 	                   ((combined || smooth_alphatest) ? 5 : ((smooth && !multitextured) ? 3 : (multitextured ? 11 : 0)))));
+	/* THE BYTESWAP PAIR IS TESTED ON THE CHAIN'S ANSWER, NOT ALONGSIDE IT.
+	 * Slot 95 swaps exactly the five inputs slot 0 reads, so it may only
+	 * replace slot 0 -- asking the chain first is what guarantees that,
+	 * where a predicate of its own would have to restate every term above
+	 * and would swallow a shape the moment one of them changed. */
+	beswap = direct && (g_mglv3d_beswap != 0) && (vex_code_offset == 0);
+	if (beswap)
+		vex_code_offset = 95;
 	/* multitextured's own frag_code_offset is a 3-way dispatch on multitex_env,
 	 * which selects the combine mode. */
 	/* SMOOTH FOG ARMS FIRST. smooth_alphatest and combined are the first two
@@ -4432,7 +4705,9 @@ static void gl_EmitPrimitiveV3DEx(GLcontext context, int* indices, int count, UB
 		              (lit              ? D_SR_LIT              : 0) |
 		              (colormaterial    ? D_SR_COLORMATERIAL    : 0) |
 		              ((smooth_untex_alphatest || lit_alphatest) ?
-		                                  D_SR_SMOOTH_SHAPE_ALPHATEST : 0);
+		                                  D_SR_SMOOTH_SHAPE_ALPHATEST : 0) |
+		              (direct           ? D_SR_DIRECT           : 0) |
+		              (beswap           ? D_SR_BESWAP           : 0);
 		/* A lit TEXTURED draw is the third three-record shape, alongside combined
 		 * and smooth_alphatest: position, s/t, normal. Lit untextured has two,
 		 * position and normal, which is the same count as the default arm.
@@ -4442,7 +4717,9 @@ static void gl_EmitPrimitiveV3DEx(GLcontext context, int* indices, int count, UB
 		 * shape in the driver that has four. This expression is repeated by the
 		 * rec[] patch below and by d_glShaderState's argument, and all three must
 		 * agree. */
-		ULONG nrec   = (ULONG)(2
+		ULONG nrec   = direct
+		             ? (ULONG)(2 + ((textured && smooth) ? 1 : 0))
+		             : (ULONG)(2
 		                + ((combined || smooth_alphatest || (lit && textured)
 		                    || (lit && colormaterial)) ? 1 : 0)
 		                + ((lit && textured && colormaterial) ? 1 : 0));
@@ -4450,6 +4727,15 @@ static void gl_EmitPrimitiveV3DEx(GLcontext context, int* indices, int count, UB
 		                nrec * sizeof(v3d_gl_shader_state_attribute_record)) / 4;
 		ULONG* rec;
 		ULONG w;
+
+#ifndef MGLV3D_NO_FRAME_CENSUS
+		/* WHICH shader each game actually runs. Every pattern sweep so far has
+		 * treated all 97 alike, with only glquake's hot one known from the
+		 * counters -- so a 61-instruction fog variant could be the hot shader
+		 * somewhere and nothing would have shown it. One increment a draw. */
+		if (frag_code_offset < 128)
+			g_mglv3d_frag_shader_draws[frag_code_offset]++;
+#endif
 
 		if (!(s_srec.valid && s_srec.gen == g_v3d_cl_generation && s_srec.sb_start == sb->start &&
 		      s_srec.code_base == backend->shader_code_mem.hostptr &&
@@ -4489,6 +4775,25 @@ static void gl_EmitPrimitiveV3DEx(GLcontext context, int* indices, int count, UB
 		 * the colour in texbuf2 and is patched by the line above. */
 		if (nwords > 21)
 			rec[21] = LE32((ULONG)colbuf);
+		/* EVERY DIRECT RECORD'S STRIDE, which the template cannot carry: these are
+		 * the app's array strides, per draw, while the template is keyed on
+		 * shape alone. Word 3 of a record is its stride -- attr0 at rec[11],
+		 * attr1 at rec[15], attr2 at rec[19] -- and the addresses went in above
+		 * with the rest. */
+		if (direct)
+		{
+			const MGLAPointer* ap = &context->ArrayPointer;
+
+			ULONG cstride = const_color ? 0UL : (ULONG)ap->colorstride;
+
+			rec[11] = LE32((ULONG)ap->vertexstride);
+			if (!textured)
+				rec[15] = LE32(cstride);
+			else
+				rec[15] = LE32((ULONG)ap->texcoordstride);
+			if (textured && smooth)
+				rec[19] = LE32(cstride);
+		}
 
 	}
 
@@ -4621,7 +4926,7 @@ static void gl_EmitPrimitiveV3DEx(GLcontext context, int* indices, int count, UB
 	 * address, even though the frame will not be submitted either way. */
 	if (sb->capacity != unif_frag_pre_capacity)
 	{
-		E(("gl_EmitPrimitiveV3D: state_buf grew mid-sequence building this draw's fragment uniforms (unif_frag_address now stale) -- marking frame corrupted, dropping\n"));
+		E_FEW(("gl_EmitPrimitiveV3D: state_buf grew mid-sequence building this draw's fragment uniforms (unif_frag_address now stale) -- marking frame corrupted, dropping\n"));
 		backend->frame_corrupted = TRUE;
 		return;
 	}
@@ -4677,7 +4982,9 @@ static void gl_EmitPrimitiveV3DEx(GLcontext context, int* indices, int count, UB
 		bound_tex2->last_draw_frame = (v3d_u32)g_mglv3d_frame_number;
 
 	d_glShaderState(backend, staterecordAddress,
-	                (ULONG)(2
+	                direct
+	                ? (ULONG)(2 + ((textured && smooth) ? 1 : 0))
+	                : (ULONG)(2
 	                 + ((combined || smooth_alphatest || (lit && textured)
 	                     || (lit && colormaterial)) ? 1 : 0)
 	                 + ((lit && textured && colormaterial) ? 1 : 0)));
@@ -5185,7 +5492,7 @@ static int d_BuildWireIndices(GLcontext context, int prim, int n)
 }
 
 /*
- * The LOCKED/indexed path's wireframe. A client application draws its world surfaces this
+ * The LOCKED/indexed path's wireframe. glquake draws its world surfaces this
  * way -- glLockArrays plus an index list per texture and lightmap -- so without
  * this, gl_wireframe changes nothing on screen except the few surfaces that
  * take another route. Found exactly that way: the world stayed solid and only

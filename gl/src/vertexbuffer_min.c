@@ -80,6 +80,8 @@ void GLBegin(GLcontext context, GLenum mode)
 	 * callers (see GLVertex4f). */
 	context->CurTexQ0 = 1.0f;
 	context->VertexBufferPointer = 0;
+	/* No vertex in the block yet, so none carries a real w or q. */
+	context->VBRealW = GL_FALSE;
 	/* Reset per glBegin/glEnd sequence; see context.h's comment on
 	 * UsedArrayElement. */
 	context->UsedArrayElement = GL_FALSE;
@@ -765,6 +767,7 @@ void GLVertex4f(GLcontext context, GLfloat x, GLfloat y, GLfloat z, GLfloat w)
 	thisvertex.v.u0 = context->CurTexU0;
 	thisvertex.v.v0 = context->CurTexV0;
 	thisvertex.q    = context->CurTexQ0;
+
 	thisvertex.v.u1 = context->CurTexU1;
 	thisvertex.v.v1 = context->CurTexV1;
 
@@ -778,6 +781,16 @@ void GLVertex4f(GLcontext context, GLfloat x, GLfloat y, GLfloat z, GLfloat w)
 	thisvertex.v.y = y;
 	thisvertex.v.z = z;
 	thisvertex.v.w = w;
+
+	/* THE REAL-W/Q ANSWER, decided here rather than by a scan of the whole
+	 * buffer per draw: both words were just stored, so this reads them back
+	 * out of cache instead of traversing the buffer a second time, and a
+	 * display list carries the answer with its captured batch. 1.0f is
+	 * 0x3F800000 and nothing else, so this is `w != 1.0f || q != 1.0f`
+	 * without an FPU compare. */
+	if ((*(const ULONG*)&thisvertex.v.w ^ 0x3F800000UL) |
+	    (*(const ULONG*)&thisvertex.q   ^ 0x3F800000UL))
+		context->VBRealW = GL_TRUE;
 
 	thisvertex.normal = context->NormalBufferPointer;
 

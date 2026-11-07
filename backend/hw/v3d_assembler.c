@@ -3,11 +3,11 @@
  */
 
 /*
- * QPU shader assembler, ported from an earlier library by the same author
+ * QPU shader assembler, ported from the author's earlier rpiv3d.library
  * (a single-header library -- #define V3D_ASSEMBLER_IMPLEMENTATION then
  * #include to get the implementation, matching stb-style headers).
  * v3d_assembler.h holds that header; this file is the adaptation layer
- * the earlier library's own top matter provided, rewritten for MiniGLV3D.
+ * rpiv3d.library's own top matter provided, rewritten for MiniGLV3D.
  *
  * v3d_assembler.h needs two REQUIRED macros defined before inclusion:
  *  - v3d_memcmp: standard memcmp, no adaptation needed.
@@ -15,7 +15,7 @@
  *    ("// >>> qpu_disasm.c", a single call site inside `append()`) --
  *    MiniGLV3D only ever ASSEMBLES (mnemonics -> machine code), never
  *    disassembles, so that code path is dead for our purposes. Stubbed
- *    rather than porting the earlier library's own myvsnprintf (which used a
+ *    rather than porting rpiv3d.library's own myvsnprintf (which used a
  *    global library-base pointer -- exactly the kind of global-state pattern
  *    MiniGLV3D's architecture avoids; V3DDevice is always passed
  *    explicitly, never assumed via a global).
@@ -24,13 +24,13 @@
  * (`struct v3d_device_info;`) and uses it via pointer (devinfo->ver
  * etc.) -- needs the FULL definition in scope before the implementation
  * block. v3d_device.h's struct v3d_device_info is field-identical to
- * the earlier library's original, so including it first is sufficient --
+ * rpiv3d.library's original, so including it first is sufficient --
  * no new struct needed.
  *
  * D macro collision: v3d_assembler.h defines its own `#define D 1 //
  * Destination` internally (a QPU opcode-encoding field constant,
  * unrelated to this codebase's D()/E() debug-print macros) -- colliding
- * with v3d_debug.h's D(x). the earlier library's own assembler handles this by
+ * with v3d_debug.h's D(x). rpiv3d.library's own assembler handles this by
  * NOT including v3d_debug.h until AFTER the implementation block (letting
  * v3d_assembler.h's own D win during that section, since it also
  * self-declares kprintf/E() -- see its own line ~90), then `#undef D` +
@@ -66,9 +66,9 @@ static size_t v3d_assembler_vsnprintf_stub(char* s, size_t n, const char* format
 #include "v3d_debug.h"
 
 /*
- * Shader mnemonic source, copied verbatim from the earlier library (the ACTIVE
+ * Shader mnemonic source, copied verbatim from rpiv3d.library (the ACTIVE
  * set -- a second, disabled copy sat in a permanent #if 0 block there and
- * was not carried over). Same content as the earlier library's
+ * was not carried over). Same content as rpiv3d.library's
  * pseudocode+mnemonic form, just without the register-allocation comments.
  */
 /*
@@ -332,7 +332,7 @@ static const char* g_vertex_shader_assembly[] =
 	// w_out  = x_in M_03 + y_in M_13 + z_in M_23 + w_in M_33
 	//fadd( assembler, w_out, w_out, acc );
 
-    "fadd rf7, rf7, r0 ; nop",
+    "fadd recip, rf7, r0 ; nop",
 
     //
     //END OF MATRIX
@@ -344,7 +344,6 @@ static const char* g_vertex_shader_assembly[] =
 	// calculate r4 = 1 / w_s
 	//mov_addalu( assembler, rmagic(recip), w_s );
 
-    "or recip, rf7, rf7             ; nop",
 
 	// wait an instruction for the SFU to calculate and put result into r4
 
@@ -398,12 +397,11 @@ static const char* g_vertex_shader_assembly[] =
 	//ftoin( assembler, y_p, y_p );
 
     "ftoin rf8, rf8 ; nop",
-    "ftoin rf9, rf9 ; nop",
+    "ftoin rf9, rf9 ; fmul rf13, rf6, r4",
 
 	// calculate zS in Cartesian, which normalizes it
 	//fmul( assembler, z_sc, z_s, r(4) );
 
-    "nop ; fmul rf13, rf6, r4",
     /* The Z scale and offset come from the uniform stream
      * (v3d_my_uniforms.z_scale / .z_offset, draw.c), APPENDED after the 16
      * matrix values -- so these two reads must stay the LAST ldunif* in this
@@ -412,8 +410,7 @@ static const char* g_vertex_shader_assembly[] =
      * Two instructions of slack before first use; the matrix multiply above
      * proves one is enough. */
     "nop ; nop ; ldunifrf.rf0",          // viewport z scale  (context->sz)
-    "nop ; nop ; ldunifrf.rf1",          // viewport z offset (context->az)
-    "nop ; fmul rf13, rf13, rf0",
+    "nop ; fmul rf13, rf13, rf0 ; ldunifrf.rf1",          // viewport z offset (context->az)
     "fadd rf13, rf13, rf1 ; nop",
 
 	// now store everything to the VPM
@@ -463,6 +460,762 @@ static const char* g_coordinate_shader_assembly[] = {
     "ldvpmv_in rf0,  0 ; nop",
     "ldvpmv_in rf1,  1 ; nop",
     "ldvpmv_in rf2,  2 ; nop",
+
+    // calculate x_s y_s z_s w_s
+	// from x_m y_m z_m w_m using M_ms
+	// this does the matrix multiply
+	// it reads the matrix coefficients from the uniforms
+	// r0 and r5 are overwritten as a side effect
+    //
+    //DO MATRIX MAGIC!!
+    //
+
+    //	  qpu_mul_v4_m44(
+	//	  assembler,
+	//	  x_m, y_m, z_m, w_m,   -> rf0, rf1, rf2, rf3
+	//	  x_s, y_s, z_s, w_s    -> rf4, rf5, rf6, rf7
+
+    // x_out = x_in M_00 + y_in M_10 + z_in M_20 + w_in M_30
+	// r5 = M_00
+	//ldunif( assembler );
+
+    "nop ; nop ; ldunif",
+
+	// x_out = x_in M_00
+	//fmul( assembler, x_out, x_in, r(5) );
+    // r5 = M_10
+	//ldunif( assembler );
+
+    "nop ; fmul rf4, rf0, r5 ; ldunif",
+
+	// acc = y_m M_10
+	//fmul( assembler, acc, y_in, r(5) );
+
+    "nop ; fmul r0, rf1, r5",
+
+	// x_out += y_in M_10
+	// x_out  = x_in M_00 + y_in M_10
+	//fadd( assembler, x_out, x_out, acc );
+	// r5 = M_20
+	//ldunif( assembler );
+
+    "fadd rf4, rf4, r0 ; nop ; ldunif",
+
+	// acc = z_in M_20
+	//fmul( assembler, acc, z_in, r(5) );
+
+    "nop ; fmul r0, rf2, r5",
+
+	// x_out += z_in M_20
+	// x_out  = x_in M_00 + y_in M_10 + z_in M_20
+	//fadd( assembler, x_out, x_out, acc );
+	// r5 = M_30
+	//ldunif( assembler );
+
+    "fadd rf4, rf4, r0 ; nop ; ldunif",
+
+	// acc = w_in M_30
+	//fmul( assembler, acc, w_in, r(5) );
+
+    "nop ; fmul r0, rf3, r5",
+
+	// x_out += w_in M_30
+	// x_out  = x_in M_00 + y_in M_10 + z_in M_20 + w_in M_30
+	//fadd( assembler, x_out, x_out, acc );
+	// r5 = M_01
+	//ldunif( assembler );
+
+    "fadd rf4, rf4, r0 ; nop ; ldunif",
+
+	// y_out = x_in M_01
+	//fmul( assembler, y_out, x_in, r(5) );
+	// r5 = M_11
+	//ldunif( assembler );
+
+    "nop ; fmul rf5, rf0, r5 ; ldunif",
+
+	// acc = y_in M_11
+	//fmul( assembler, acc, y_in, r(5) );
+
+    "nop ; fmul r0, rf1, r5",
+
+	// y_out += y_in M_11
+	// y_out  = x_in M_01 + y_in M_11
+	//fadd( assembler, y_out, y_out, acc );
+	// r5 = M_21
+	//ldunif( assembler );
+
+    "fadd rf5, rf5, r0 ; nop ; ldunif",
+
+	// acc = z_in M_21
+	//fmul( assembler, acc, z_in, r(5) );
+
+    "nop ; fmul r0, rf2, r5",
+
+	// y_out += z_in M_21
+	// y_out  = x_in M_01 + y_in M_11 + z_in M_21
+	//fadd( assembler, y_out, y_out, acc );
+	// r5 = M_31
+	//ldunif( assembler );
+
+    "fadd rf5, rf5, r0 ; nop ; ldunif",
+
+	// acc = w_in M_31
+	//fmul( assembler, acc, w_in, r(5) );
+
+    "nop ; fmul r0, rf3, r5",
+
+	// y_out += w_in M_31
+	// y_out  = x_in M_01 + y_in M_11 + z_in M_21 + w_in M_31
+	//fadd( assembler, y_out, y_out, acc );
+	// r5 = M_02
+	//ldunif( assembler );
+
+    "fadd rf5, rf5, r0 ; nop ; ldunif",
+
+	// z_out = x_in M_02
+	//fmul( assembler, z_out, x_in, r(5) );
+	// r5 = M_12
+	//ldunif( assembler );
+
+    "nop ; fmul rf6, rf0, r5 ; ldunif",
+
+	// acc = y_in M_12
+	//fmul( assembler, acc, y_in, r(5) );
+
+    "nop ; fmul r0, rf1, r5",
+
+	// z_out += y_in M_12
+	// z_out  = z_in M_02 + y_in M_12
+	//fadd( assembler, z_out, z_out, acc );
+	// r5 = M_22
+	//ldunif( assembler );
+
+    "fadd rf6, rf6, r0 ; nop ; ldunif",
+
+	// acc = z_in M_22
+	//fmul( assembler, acc, z_in, r(5) );
+
+    "nop ; fmul r0, rf2, r5",
+
+	// z_out += z_in M_22
+	// z_out  = z_in M_02 + y_in M_12 + z_in M_22
+	//fadd( assembler, z_out, z_out, acc );
+	// r5 = M_32
+	//ldunif( assembler );
+
+    "fadd rf6, rf6, r0 ; nop ; ldunif",
+
+	// acc = w_in M_32
+	//fmul( assembler, acc, w_in, r(5) );
+
+    "nop ; fmul r0, rf3, r5",
+
+	// z_out += w_in M_32
+	// z_out  = z_in M_02 + y_in M_12 + z_in M_22 + w_in M_32
+	//fadd( assembler, z_out, z_out, acc );
+	// r5 = M_03
+	//ldunif( assembler );
+
+    "fadd rf6, rf6, r0 ; nop ; ldunif",
+
+	// w_s = x_in M_03
+	//fmul( assembler, w_out, x_in, r(5) );
+	// r5 = M_13
+	//ldunif( assembler );
+
+    "nop ; fmul rf7, rf0, r5 ; ldunif",
+
+	// acc = y_in M_13
+	//fmul( assembler, acc, y_in, r(5) );
+
+    "nop ; fmul r0, rf1, r5",
+
+	// w_out += y_in M_13
+	// w_out  = x_in M_03 + y_in M_13
+	//fadd( assembler, w_out, w_out, acc );
+	// r5 = M_23
+	//ldunif( assembler );
+
+    "fadd rf7, rf7, r0 ; nop ; ldunif",
+
+	// acc = z_in M_23
+	//fmul( assembler, acc, z_in, r(5) );
+
+    "nop ; fmul r0, rf2, r5",
+
+	// w_out += z_in M_23
+	// w_out  = x_in M_03 + y_in M_13 + z_in M_23
+	//fadd( assembler, w_out, w_out, acc );
+	// r5 = M_33
+	//ldunif( assembler );
+
+    "fadd rf7, rf7, r0 ; nop ; ldunif",
+
+	// acc = w_in M_33
+	//fmul( assembler, acc, w_in, r(5) );
+
+    "nop ; fmul r0, rf3, r5",
+
+	// w_out += w_in M_33
+	// w_out  = x_in M_03 + y_in M_13 + z_in M_23 + w_in M_33
+	//fadd( assembler, w_out, w_out, acc );
+
+    "fadd rf7, rf7, r0 ; nop",
+
+    //
+    //END OF MATRIX
+    //
+
+    // calculate r4 = 1 / w_s - recip stores in r4
+    //mov_addalu( assembler, rmagic(recip), w_s );
+
+    "or recip, rf7, rf7             ; nop",
+
+    // wait an instruction for the SFU to calculate and put result into r4
+
+    "nop ; nop",
+
+	// x_p = x_s / w_s * 0.5 * scale_p
+	// acc_a = x_s / w_s
+    //fmul( assembler, acc_a, x_s, r(4) );
+
+    "nop ; fmul r0, rf4, r4",
+
+    // acc_a = x_s / w_s * scale_p
+	//fmul( assembler, acc_a, acc_a, scale_p );
+
+    "nop ; fmul r0, r0, rf10",
+
+    // x_p = x_s / w_s * scale_p * 0.5 * 256.0
+	//fmul( assembler, x_p, acc_a, immfp2(-1 + 8) );
+
+    "nop ; fmul rf8, r0, 0x43000000",
+
+    // y_p = -y_s / w_s * scale_p * 0.5 * 256.0
+	// acc_a = 0.0
+    //fsub( assembler, acc_a, acc_a, acc_a );
+
+    "fsub r0, r0, r0 ; nop",
+
+	// acc_a = 0 - y_s =
+	//fsub( assembler, acc_a, acc_a, y_s );
+
+    "fsub r0, r0, rf5 ; nop",
+
+	// acc_a = 1 / w_s (r4) * y_s
+	//fmul( assembler, acc_a, acc_a, r(4) );
+
+    "nop ; fmul r0, r0, r4",
+
+	// acc_a = y_s / w_s * scale_p_y (separate Y scale, rf14)
+	//fmul( assembler, acc_a, acc_a, scale_p_y );
+
+    "nop ; fmul r0, r0, rf14",
+
+	// y_p = y_s / w_s * scale_p_y * 0.5 * 256.0
+	//fmul( assembler, y_p, acc_a, immfp2(-1 + 8) );
+
+    "nop ; fmul rf9, r0, 0x43000000",
+
+    // convert screen values to integer
+	//ftoin( assembler, x_p, x_p );
+	//ftoin( assembler, y_p, y_p );
+
+    "ftoin rf8, rf8 ; nop",
+    "ftoin rf9, rf9 ; nop",
+
+    // now write everything out to the vpm
+	//stvpmv( assembler, immi(0), x_s );
+	//stvpmv( assembler, immi(1), y_s );
+	//stvpmv( assembler, immi(2), z_s );
+	//stvpmv( assembler, immi(3), w_s );
+	//stvpmv( assembler, immi(4), x_p );
+	//stvpmv( assembler, immi(5), y_p );
+
+    "stvpmv 0, rf4                  ; nop",
+    "stvpmv 1, rf5                  ; nop",
+    "stvpmv 2, rf6                  ; nop",
+    "stvpmv 3, rf7                  ; nop",
+    "stvpmv 4, rf8                  ; nop",
+    "stvpmv 5, rf9                  ; nop",
+
+    // this is at the end of Macoy's shader but it doesn't validate
+    "vpmwt -              ; nop",
+    "nop                  ; nop ; thrsw",
+    "nop                  ; nop",
+    "nop                  ; nop",
+};
+
+/*
+ * BYTE-ORDER-SWAPPING PAIR. A copy of g_vertex_shader_assembly and
+ * g_coordinate_shader_assembly -- a copy rather than an in-place edit, as
+ * every other variant in this file is -- whose only difference is that each
+ * VPM input is byte-reversed before it is used. They let an attribute record
+ * point at 68k-native (big-endian) vertex data directly, instead of the
+ * driver byte-swapping every float into a packed buffer first
+ * (draw.c's swap_float32_into, 9 floats per vertex).
+ *
+ * Selected by draw.c when g_mglv3d_beswap is set; nothing reaches them
+ * otherwise.
+ */
+static const char* g_vertex_shader_beswap_assembly[] =
+{
+	// set the model w value w_m = 1.0
+	//mov_addalu( assembler, w_m, immfp2(0) );
+
+    "or rf3, 0x3f800000, 0x3f800000 ; nop",
+
+	// get the scale factor to use with xP and yP
+	//ldunifrf( assembler, scale_p );
+
+    "nop ; nop ; ldunifrf.rf10",
+
+    /* Separate Y-axis screen-space scale (rf14, free/untouched here): a
+     * non-square screen needs its own Y scale rather than sharing scale_p
+     * with X. Second
+     * uniform in stream order right after scale_p (rf10), before the
+     * M_00.. matrix uniforms -- draw.c's v3d_my_uniforms struct has a
+     * matching scale_p_y field at this exact position. */
+    "nop ; nop ; ldunifrf.rf14", // scale_p_y
+
+	// retrieve x_m, y_m, z_m model coordinates
+	// from the three VPM offsets
+	///ldvpmv_in( assembler, x_m, immi(0) );
+	///ldvpmv_in( assembler, y_m, immi(1) );
+	///ldvpmv_in( assembler, z_m, immi(2) );
+
+    "ldvpmv_in rf0,  0 ; nop",
+    "ldvpmv_in rf1,  1 ; nop",
+    "ldvpmv_in rf2,  2 ; nop",
+
+	// retrieve (s,t) texture coordinate for the vertex
+	// from the VPM
+	//ldvpmv_in( assembler, s, immi(3) );
+	//ldvpmv_in( assembler, t, immi(4) );
+
+    "ldvpmv_in rf11,  3 ; nop",
+    "ldvpmv_in rf12,  4 ; nop",
+
+    /* BYTE-ORDER SWAP OF THE VPM INPUTS. The values above arrived as raw
+     * 32-bit words -- an INT record with read_as_int_uint set, pointed
+     * straight at the application's own big-endian arrays, so no CPU swap and
+     * no packed copy happened on the way in. Each is reversed in place here
+     * and the rest of the shader is untouched.
+     *
+     * rf4/rf5 hold the two masks. They are the matrix multiply's own x_s/y_s
+     * outputs, written a few instructions below and dead until then, so the
+     * swap costs no register of its own -- which is what lets the same block
+     * fit the shaders that already reach rf31.
+     *
+     * The masks are built from small immediates rather than read as uniforms:
+     * 0xFF00FF00 is not a small immediate, 15 is, and the uniform stream's
+     * order is load-bearing (draw.c's v3d_my_uniforms). Shift and rotate use
+     * only the low 5 bits of their operand, so `-16` shifts by 16 and `-8`
+     * rotates right by 24. */
+    "or rf4, 15, 15 ; nop",       // rf4 = 0x0000000F
+    "shl rf5, rf4, 4 ; nop",      // rf5 = 0x000000F0
+    "or rf4, rf4, rf5 ; nop",     // rf4 = 0x000000FF
+    "shl rf5, rf4, -16 ; nop",    // rf5 = 0x00FF0000
+    "or rf4, rf4, rf5 ; nop",     // rf4 = 0x00FF00FF
+    "not rf5, rf4 ; nop",         // rf5 = 0xFF00FF00
+
+    /* x_m */
+    "ror r0, rf0, 8 ; nop",
+    "ror r1, rf0, -8 ; nop",
+    "and r0, r0, rf5 ; nop",
+    "and r1, r1, rf4 ; nop",
+    "or rf0, r0, r1 ; nop",
+
+    /* y_m */
+    "ror r0, rf1, 8 ; nop",
+    "ror r1, rf1, -8 ; nop",
+    "and r0, r0, rf5 ; nop",
+    "and r1, r1, rf4 ; nop",
+    "or rf1, r0, r1 ; nop",
+
+    /* z_m */
+    "ror r0, rf2, 8 ; nop",
+    "ror r1, rf2, -8 ; nop",
+    "and r0, r0, rf5 ; nop",
+    "and r1, r1, rf4 ; nop",
+    "or rf2, r0, r1 ; nop",
+
+    /* s */
+    "ror r0, rf11, 8 ; nop",
+    "ror r1, rf11, -8 ; nop",
+    "and r0, r0, rf5 ; nop",
+    "and r1, r1, rf4 ; nop",
+    "or rf11, r0, r1 ; nop",
+
+    /* t */
+    "ror r0, rf12, 8 ; nop",
+    "ror r1, rf12, -8 ; nop",
+    "and r0, r0, rf5 ; nop",
+    "and r1, r1, rf4 ; nop",
+    "or rf12, r0, r1 ; nop",
+
+	// calculate x_s y_s z_s w_s
+	// from x_m y_m z_m w_m using M_ms
+	// this does the matrix multiply
+	// it reads the matrix coefficients from the uniforms
+	// r0 and r5 are overwritten as a side effect
+
+    //
+    //DO MATRIX MAGIC!!
+    //
+
+    //	  qpu_mul_v4_m44(
+	//	  assembler,
+	//	  x_m, y_m, z_m, w_m,   -> rf0, rf1, rf2, rf3
+	//	  x_s, y_s, z_s, w_s    -> rf4, rf5, rf6, rf7
+
+    // x_out = x_in M_00 + y_in M_10 + z_in M_20 + w_in M_30
+	// r5 = M_00
+	//ldunif( assembler );
+
+    "nop ; nop ; ldunif",
+
+	// x_out = x_in M_00
+	//fmul( assembler, x_out, x_in, r(5) );
+    // r5 = M_10
+	//ldunif( assembler );
+
+    "nop ; fmul rf4, rf0, r5 ; ldunif",
+
+	// acc = y_m M_10
+	//fmul( assembler, acc, y_in, r(5) );
+
+    "nop ; fmul r0, rf1, r5",
+
+	// x_out += y_in M_10
+	// x_out  = x_in M_00 + y_in M_10
+	//fadd( assembler, x_out, x_out, acc );
+	// r5 = M_20
+	//ldunif( assembler );
+
+    "fadd rf4, rf4, r0 ; nop ; ldunif",
+
+	// acc = z_in M_20
+	//fmul( assembler, acc, z_in, r(5) );
+
+    "nop ; fmul r0, rf2, r5",
+
+	// x_out += z_in M_20
+	// x_out  = x_in M_00 + y_in M_10 + z_in M_20
+	//fadd( assembler, x_out, x_out, acc );
+	// r5 = M_30
+	//ldunif( assembler );
+
+    "fadd rf4, rf4, r0 ; nop ; ldunif",
+
+	// acc = w_in M_30
+	//fmul( assembler, acc, w_in, r(5) );
+
+    "nop ; fmul r0, rf3, r5",
+
+	// x_out += w_in M_30
+	// x_out  = x_in M_00 + y_in M_10 + z_in M_20 + w_in M_30
+	//fadd( assembler, x_out, x_out, acc );
+	// r5 = M_01
+	//ldunif( assembler );
+
+    "fadd rf4, rf4, r0 ; nop ; ldunif",
+
+	// y_out = x_in M_01
+	//fmul( assembler, y_out, x_in, r(5) );
+	// r5 = M_11
+	//ldunif( assembler );
+
+    "nop ; fmul rf5, rf0, r5 ; ldunif",
+
+	// acc = y_in M_11
+	//fmul( assembler, acc, y_in, r(5) );
+
+    "nop ; fmul r0, rf1, r5",
+
+	// y_out += y_in M_11
+	// y_out  = x_in M_01 + y_in M_11
+	//fadd( assembler, y_out, y_out, acc );
+	// r5 = M_21
+	//ldunif( assembler );
+
+    "fadd rf5, rf5, r0 ; nop ; ldunif",
+
+	// acc = z_in M_21
+	//fmul( assembler, acc, z_in, r(5) );
+
+    "nop ; fmul r0, rf2, r5",
+
+	// y_out += z_in M_21
+	// y_out  = x_in M_01 + y_in M_11 + z_in M_21
+	//fadd( assembler, y_out, y_out, acc );
+	// r5 = M_31
+	//ldunif( assembler );
+
+    "fadd rf5, rf5, r0 ; nop ; ldunif",
+
+	// acc = w_in M_31
+	//fmul( assembler, acc, w_in, r(5) );
+
+    "nop ; fmul r0, rf3, r5",
+
+	// y_out += w_in M_31
+	// y_out  = x_in M_01 + y_in M_11 + z_in M_21 + w_in M_31
+	//fadd( assembler, y_out, y_out, acc );
+	// r5 = M_02
+	//ldunif( assembler );
+
+    "fadd rf5, rf5, r0 ; nop ; ldunif",
+
+	// z_out = x_in M_02
+	//fmul( assembler, z_out, x_in, r(5) );
+	// r5 = M_12
+	//ldunif( assembler );
+
+    "nop ; fmul rf6, rf0, r5 ; ldunif",
+
+	// acc = y_in M_12
+	//fmul( assembler, acc, y_in, r(5) );
+
+    "nop ; fmul r0, rf1, r5",
+
+	// z_out += y_in M_12
+	// z_out  = z_in M_02 + y_in M_12
+	//fadd( assembler, z_out, z_out, acc );
+	// r5 = M_22
+	//ldunif( assembler );
+
+    "fadd rf6, rf6, r0 ; nop ; ldunif",
+
+	// acc = z_in M_22
+	//fmul( assembler, acc, z_in, r(5) );
+
+    "nop ; fmul r0, rf2, r5",
+
+	// z_out += z_in M_22
+	// z_out  = z_in M_02 + y_in M_12 + z_in M_22
+	//fadd( assembler, z_out, z_out, acc );
+	// r5 = M_32
+	//ldunif( assembler );
+
+    "fadd rf6, rf6, r0 ; nop ; ldunif",
+
+	// acc = w_in M_32
+	//fmul( assembler, acc, w_in, r(5) );
+
+    "nop ; fmul r0, rf3, r5",
+
+	// z_out += w_in M_32
+	// z_out  = z_in M_02 + y_in M_12 + z_in M_22 + w_in M_32
+	//fadd( assembler, z_out, z_out, acc );
+	// r5 = M_03
+	//ldunif( assembler );
+
+    "fadd rf6, rf6, r0 ; nop ; ldunif",
+
+	// w_s = x_in M_03
+	//fmul( assembler, w_out, x_in, r(5) );
+	// r5 = M_13
+	//ldunif( assembler );
+
+    "nop ; fmul rf7, rf0, r5 ; ldunif",
+
+	// acc = y_in M_13
+	//fmul( assembler, acc, y_in, r(5) );
+
+    "nop ; fmul r0, rf1, r5",
+
+	// w_out += y_in M_13
+	// w_out  = x_in M_03 + y_in M_13
+	//fadd( assembler, w_out, w_out, acc );
+	// r5 = M_23
+	//ldunif( assembler );
+
+    "fadd rf7, rf7, r0 ; nop ; ldunif",
+
+	// acc = z_in M_23
+	//fmul( assembler, acc, z_in, r(5) );
+
+    "nop ; fmul r0, rf2, r5",
+
+	// w_out += z_in M_23
+	// w_out  = x_in M_03 + y_in M_13 + z_in M_23
+	//fadd( assembler, w_out, w_out, acc );
+	// r5 = M_33
+	//ldunif( assembler );
+
+    "fadd rf7, rf7, r0 ; nop ; ldunif",
+
+	// acc = w_in M_33
+	//fmul( assembler, acc, w_in, r(5) );
+
+    "nop ; fmul r0, rf3, r5",
+
+	// w_out += w_in M_33
+	// w_out  = x_in M_03 + y_in M_13 + z_in M_23 + w_in M_33
+	//fadd( assembler, w_out, w_out, acc );
+
+    "fadd recip, rf7, r0 ; nop",
+
+    //
+    //END OF MATRIX
+    //
+
+	// at this point x_s, y_s, z_s, w_s are all calculated
+	// now generate the x_p and y_p pixel positions
+
+	// calculate r4 = 1 / w_s
+	//mov_addalu( assembler, rmagic(recip), w_s );
+
+
+	// wait an instruction for the SFU to calculate and put result into r4
+
+    "nop ; nop",
+
+	// x_p = x_s / w_s * 0.5 * scale_p
+	// acc_a = x_s / w_s
+	//fmul( assembler, acc_a, x_s, r(4) );
+
+    "nop ; fmul r0, rf4, r4",
+
+    // acc_a = x_s / w_s * scale_p
+	//fmul( assembler, acc_a, acc_a, scale_p );
+
+    "nop ; fmul r0, r0, rf10",
+
+	// x_p = x_s / w_s * scale_p * 0.5 * 256.0
+	//fmul( assembler, x_p, acc_a, immfp2(-1 + 8) );
+
+    "nop ; fmul rf8, r0, 0x43000000",
+
+	// invert sign of y_s
+	// acc_a = 0.0
+	//fsub( assembler, acc_a, acc_a, acc_a );
+
+    "fsub r0, r0, r0 ; nop",
+
+	// acc_a = 0.0 - y_s
+	//fsub( assembler, acc_a, acc_a, y_s );
+
+    "fsub r0, r0, rf5 ; nop",
+
+	// y_p = -y_s / w_s * scale_p * 0.5 * 256.0
+	// acc_a = 1 / w_s (r4) * -y_s
+	//fmul( assembler, acc_a, acc_a, r(4) );
+
+    "nop ; fmul r0, r0, r4",
+
+	// acc_a = -y_s / w_s * scale_p_y (separate Y scale, rf14)
+	//fmul( assembler, acc_a, acc_a, scale_p_y );
+
+    "nop ; fmul r0, r0, rf14",
+
+	// y_p = -y_s / w_s * scale_p_y * 0.5 * 256.0
+	//fmul( assembler, y_p, acc_a, immfp2(-1 + 8) );
+
+    "nop ; fmul rf9, r0, 0x43000000",
+
+	// convert screen values to integer
+	//ftoin( assembler, x_p, x_p );
+	//ftoin( assembler, y_p, y_p );
+
+    "ftoin rf8, rf8 ; nop",
+    "ftoin rf9, rf9 ; fmul rf13, rf6, r4",
+
+	// calculate zS in Cartesian, which normalizes it
+	//fmul( assembler, z_sc, z_s, r(4) );
+
+    /* The Z scale and offset come from the uniform stream
+     * (v3d_my_uniforms.z_scale / .z_offset, draw.c), APPENDED after the 16
+     * matrix values -- so these two reads must stay the LAST ldunif* in this
+     * shader. rf0/rf1 held x_m/y_m and are dead from the end of the matrix
+     * multiply above to the end of the shader, so no new register is needed.
+     * Two instructions of slack before first use; the matrix multiply above
+     * proves one is enough. */
+    "nop ; nop ; ldunifrf.rf0",          // viewport z scale  (context->sz)
+    "nop ; fmul rf13, rf13, rf0 ; ldunifrf.rf1",          // viewport z offset (context->az)
+    "fadd rf13, rf13, rf1 ; nop",
+
+	// now store everything to the VPM
+	//stvpmv( assembler, immi(0), x_p );
+	//stvpmv( assembler, immi(1), y_p );
+	//stvpmv( assembler, immi(2), z_sc );
+	// 1 / w_s
+	//stvpmv( assembler, immi(3), r(4) );
+	//stvpmv( assembler, immi(4), s );
+	//stvpmv( assembler, immi(5), t );
+
+    "stvpmv 0, rf8                  ; nop",
+    "stvpmv 1, rf9                  ; nop",
+    "stvpmv 2, rf13                 ; nop",
+    "stvpmv 3, r4                   ; nop",
+    "stvpmv 4, rf11                 ; nop",
+    "stvpmv 5, rf12                 ; nop",
+
+    // this is at the end of Macoy's shader but it doesn't validate
+    "vpmwt -              ; nop",
+    "nop                  ; nop ; thrsw",
+    "nop                  ; nop",
+    "nop                  ; nop",
+};
+
+static const char* g_coordinate_shader_beswap_assembly[] = {
+	// set the model w value w_m = 1.0
+	//mov_addalu( assembler, w_m, immfp2(0) );
+
+    "or rf3, 0x3f800000, 0x3f800000 ; nop",
+
+    // get the scale factor to use with xP and yP
+    //ldunifrf( assembler, scale_p );
+
+    "nop ; nop ; ldunifrf.rf10",
+
+    /* Separate Y-axis screen-space scale -- same as
+     * g_vertex_shader_assembly, see that shader's own comment. */
+    "nop ; nop ; ldunifrf.rf14", // scale_p_y
+
+	// retrieve x_m, y_m, z_m model coordinates
+	// from the three VPM offsets
+	//ldvpmv_in( assembler, x_m, immi(0) );
+	//ldvpmv_in( assembler, y_m, immi(1) );
+	//ldvpmv_in( assembler, z_m, immi(2) );
+
+    "ldvpmv_in rf0,  0 ; nop",
+    "ldvpmv_in rf1,  1 ; nop",
+    "ldvpmv_in rf2,  2 ; nop",
+
+    /* Byte-order swap of the three position inputs -- same block as
+     * g_vertex_shader_beswap_assembly, see that shader's own comment. The
+     * BINNING pass reads position again, so it needs the swap too or the
+     * primitive is binned from garbage coordinates. */
+    "or rf4, 15, 15 ; nop",       // rf4 = 0x0000000F
+    "shl rf5, rf4, 4 ; nop",      // rf5 = 0x000000F0
+    "or rf4, rf4, rf5 ; nop",     // rf4 = 0x000000FF
+    "shl rf5, rf4, -16 ; nop",    // rf5 = 0x00FF0000
+    "or rf4, rf4, rf5 ; nop",     // rf4 = 0x00FF00FF
+    "not rf5, rf4 ; nop",         // rf5 = 0xFF00FF00
+
+    /* x_m */
+    "ror r0, rf0, 8 ; nop",
+    "ror r1, rf0, -8 ; nop",
+    "and r0, r0, rf5 ; nop",
+    "and r1, r1, rf4 ; nop",
+    "or rf0, r0, r1 ; nop",
+
+    /* y_m */
+    "ror r0, rf1, 8 ; nop",
+    "ror r1, rf1, -8 ; nop",
+    "and r0, r0, rf5 ; nop",
+    "and r1, r1, rf4 ; nop",
+    "or rf1, r0, r1 ; nop",
+
+    /* z_m */
+    "ror r0, rf2, 8 ; nop",
+    "ror r1, rf2, -8 ; nop",
+    "and r0, r0, rf5 ; nop",
+    "and r1, r1, rf4 ; nop",
+    "or rf2, r0, r1 ; nop",
 
     // calculate x_s y_s z_s w_s
 	// from x_m y_m z_m w_m using M_ms
@@ -947,12 +1700,10 @@ static const char* g_fragment_shader_untextured_fog_assembly[] = {
     "nop ; nop",                            // SFU latency
     "nop ; nop ; ldunifrf.rf4",             // M
     "nop ; fmul rf3, rf3, rf4",
-    "or rf5, 0x3f800000, 0x3f800000 ; nop",
-    "fsub rf5, rf5, rf4 ; nop",             // 1-M
+    "fsub rf5, 0x3f800000, rf4 ; nop",             // 1-M
     "nop ; fmul rf5, rf5, r4",
     "fadd rf3, rf3, rf5 ; nop",             // fog factor
-    "sub rf4, rf4, rf4 ; nop",
-    "fmax rf3, rf3, rf4 ; nop",
+    "fmax rf3, rf3, 0 ; nop",
     "or rf4, 0x3f800000, 0x3f800000 ; nop",
     "fmin rf3, rf3, rf4 ; nop ; ldunifrf.rf4",             // clamped to [0,1]
     "fsub rf7, rf7, rf4 ; nop",
@@ -1573,9 +2324,8 @@ static const char* g_vertex_shader_smooth_assembly[] =
     "nop ; fmul r0, rf2, r5",
     "fadd rf7, rf7, r0 ; nop ; ldunif",
     "nop ; fmul r0, rf3, r5",
-    "fadd rf7, rf7, r0 ; nop",
+    "fadd recip, rf7, r0 ; nop",
 
-    "or recip, rf7, rf7 ; nop",
     "nop ; nop",
     "nop ; fmul r0, rf4, r4",
     "nop ; fmul r0, r0, rf10",
@@ -1586,8 +2336,7 @@ static const char* g_vertex_shader_smooth_assembly[] =
     "nop ; fmul r0, r0, rf16", // scale_p_y, not the shared scale_p
     "nop ; fmul rf9, r0, 0x43000000",
     "ftoin rf8, rf8 ; nop",
-    "ftoin rf9, rf9 ; nop",
-    "nop ; fmul rf13, rf6, r4",
+    "ftoin rf9, rf9 ; fmul rf13, rf6, r4",
     /* The Z scale and offset come from the uniform stream
      * (v3d_my_uniforms.z_scale / .z_offset, draw.c), APPENDED after the 16
      * matrix values -- so these two reads must stay the LAST ldunif* in this
@@ -1596,8 +2345,7 @@ static const char* g_vertex_shader_smooth_assembly[] =
      * Two instructions of slack before first use; the matrix multiply above
      * proves one is enough. */
     "nop ; nop ; ldunifrf.rf0",          // viewport z scale  (context->sz)
-    "nop ; nop ; ldunifrf.rf1",          // viewport z offset (context->az)
-    "nop ; fmul rf13, rf13, rf0",
+    "nop ; fmul rf13, rf13, rf0 ; ldunifrf.rf1",          // viewport z offset (context->az)
     "fadd rf13, rf13, rf1 ; nop",
 
     "stvpmv 0, rf8 ; nop",
@@ -1736,9 +2484,8 @@ static const char* g_vertex_shader_smooth_textured_assembly[] =
     "nop ; fmul r0, rf2, r5",
     "fadd rf7, rf7, r0 ; nop ; ldunif",
     "nop ; fmul r0, rf3, r5",
-    "fadd rf7, rf7, r0 ; nop",
+    "fadd recip, rf7, r0 ; nop",
 
-    "or recip, rf7, rf7 ; nop",
     "nop ; nop",
     "nop ; fmul r0, rf4, r4",
     "nop ; fmul r0, r0, rf10",
@@ -1749,8 +2496,7 @@ static const char* g_vertex_shader_smooth_textured_assembly[] =
     "nop ; fmul r0, r0, rf18", // scale_p_y, not the shared scale_p
     "nop ; fmul rf9, r0, 0x43000000",
     "ftoin rf8, rf8 ; nop",
-    "ftoin rf9, rf9 ; nop",
-    "nop ; fmul rf13, rf6, r4",
+    "ftoin rf9, rf9 ; fmul rf13, rf6, r4",
     /* The Z scale and offset come from the uniform stream
      * (v3d_my_uniforms.z_scale / .z_offset, draw.c), APPENDED after the 16
      * matrix values -- so these two reads must stay the LAST ldunif* in this
@@ -1759,8 +2505,7 @@ static const char* g_vertex_shader_smooth_textured_assembly[] =
      * Two instructions of slack before first use; the matrix multiply above
      * proves one is enough. */
     "nop ; nop ; ldunifrf.rf0",          // viewport z scale  (context->sz)
-    "nop ; nop ; ldunifrf.rf1",          // viewport z offset (context->az)
-    "nop ; fmul rf13, rf13, rf0",
+    "nop ; fmul rf13, rf13, rf0 ; ldunifrf.rf1",          // viewport z offset (context->az)
     "fadd rf13, rf13, rf1 ; nop",
 
     "stvpmv 0, rf8 ; nop",
@@ -1854,9 +2599,8 @@ static const char* g_vertex_shader_smooth_textured_clipspace_assembly[] =
     "nop ; fmul r0, rf2, r5",
     "fadd rf7, rf7, r0 ; nop ; ldunif",
     "nop ; fmul r0, rf3, r5",
-    "fadd rf7, rf7, r0 ; nop",
+    "fadd recip, rf7, r0 ; nop",
 
-    "or recip, rf7, rf7 ; nop",
     "nop ; nop",
     "nop ; fmul r0, rf4, r4",
     "nop ; fmul r0, r0, rf10",
@@ -1867,8 +2611,7 @@ static const char* g_vertex_shader_smooth_textured_clipspace_assembly[] =
     "nop ; fmul r0, r0, rf18",
     "nop ; fmul rf9, r0, 0x43000000",
     "ftoin rf8, rf8 ; nop",
-    "ftoin rf9, rf9 ; nop",
-    "nop ; fmul rf13, rf6, r4",
+    "ftoin rf9, rf9 ; fmul rf13, rf6, r4",
     /* The Z scale and offset come from the uniform stream
      * (v3d_my_uniforms.z_scale / .z_offset, draw.c), APPENDED after the 16
      * matrix values -- so these two reads must stay the LAST ldunif* in this
@@ -1877,8 +2620,7 @@ static const char* g_vertex_shader_smooth_textured_clipspace_assembly[] =
      * Two instructions of slack before first use; the matrix multiply above
      * proves one is enough. */
     "nop ; nop ; ldunifrf.rf0",          // viewport z scale  (context->sz)
-    "nop ; nop ; ldunifrf.rf1",          // viewport z offset (context->az)
-    "nop ; fmul rf13, rf13, rf0",
+    "nop ; fmul rf13, rf13, rf0 ; ldunifrf.rf1",          // viewport z offset (context->az)
     "fadd rf13, rf13, rf1 ; nop",
 
     "stvpmv 0, rf8 ; nop",
@@ -1964,9 +2706,8 @@ static const char* g_vertex_shader_multitexture_assembly[] =
     "nop ; fmul r0, rf2, r5",
     "fadd rf7, rf7, r0 ; nop ; ldunif",
     "nop ; fmul r0, rf3, r5",
-    "fadd rf7, rf7, r0 ; nop",
+    "fadd recip, rf7, r0 ; nop",
 
-    "or recip, rf7, rf7 ; nop",
     "nop ; nop",
     "nop ; fmul r0, rf4, r4",
     "nop ; fmul r0, r0, rf10",
@@ -1977,8 +2718,7 @@ static const char* g_vertex_shader_multitexture_assembly[] =
     "nop ; fmul r0, r0, rf16", // scale_p_y, not the shared scale_p
     "nop ; fmul rf9, r0, 0x43000000",
     "ftoin rf8, rf8 ; nop",
-    "ftoin rf9, rf9 ; nop",
-    "nop ; fmul rf13, rf6, r4",
+    "ftoin rf9, rf9 ; fmul rf13, rf6, r4",
     /* The Z scale and offset come from the uniform stream
      * (v3d_my_uniforms.z_scale / .z_offset, draw.c), APPENDED after the 16
      * matrix values -- so these two reads must stay the LAST ldunif* in this
@@ -1987,8 +2727,7 @@ static const char* g_vertex_shader_multitexture_assembly[] =
      * Two instructions of slack before first use; the matrix multiply above
      * proves one is enough. */
     "nop ; nop ; ldunifrf.rf0",          // viewport z scale  (context->sz)
-    "nop ; nop ; ldunifrf.rf1",          // viewport z offset (context->az)
-    "nop ; fmul rf13, rf13, rf0",
+    "nop ; fmul rf13, rf13, rf0 ; ldunifrf.rf1",          // viewport z offset (context->az)
     "fadd rf13, rf13, rf1 ; nop",
 
     "stvpmv 0, rf8 ; nop",
@@ -2067,9 +2806,8 @@ static const char* g_vertex_shader_multitexture_clipspace_assembly[] =
     "nop ; fmul r0, rf2, r5",
     "fadd rf7, rf7, r0 ; nop ; ldunif",
     "nop ; fmul r0, rf3, r5",
-    "fadd rf7, rf7, r0 ; nop",
+    "fadd recip, rf7, r0 ; nop",
 
-    "or recip, rf7, rf7 ; nop",
     "nop ; nop",
     "nop ; fmul r0, rf4, r4",
     "nop ; fmul r0, r0, rf10",
@@ -2080,8 +2818,7 @@ static const char* g_vertex_shader_multitexture_clipspace_assembly[] =
     "nop ; fmul r0, r0, rf16",
     "nop ; fmul rf9, r0, 0x43000000",
     "ftoin rf8, rf8 ; nop",
-    "ftoin rf9, rf9 ; nop",
-    "nop ; fmul rf13, rf6, r4",
+    "ftoin rf9, rf9 ; fmul rf13, rf6, r4",
     /* The Z scale and offset come from the uniform stream
      * (v3d_my_uniforms.z_scale / .z_offset, draw.c), APPENDED after the 16
      * matrix values -- so these two reads must stay the LAST ldunif* in this
@@ -2090,8 +2827,7 @@ static const char* g_vertex_shader_multitexture_clipspace_assembly[] =
      * Two instructions of slack before first use; the matrix multiply above
      * proves one is enough. */
     "nop ; nop ; ldunifrf.rf0",          // viewport z scale  (context->sz)
-    "nop ; nop ; ldunifrf.rf1",          // viewport z offset (context->az)
-    "nop ; fmul rf13, rf13, rf0",
+    "nop ; fmul rf13, rf13, rf0 ; ldunifrf.rf1",          // viewport z offset (context->az)
     "fadd rf13, rf13, rf1 ; nop",
 
     "stvpmv 0, rf8 ; nop",
@@ -2141,11 +2877,12 @@ static const char* g_vertex_shader_multitexture_clipspace_assembly[] =
  * state twice through `v3d_texture_emit_state`, once per bound unit, and
  * build two TMU config uniform pairs.
  *
- * The sub/fadd unpack is done for BOTH texels independently into separate
- * registers (rf7-10 for texel0, rf20-23 for texel1), then combined via
- * GL_MODULATE's literal definition -- all four channels multiplied
- * together (matching `V3D_TEXENV_MODULATE`, the default `texenv_mode`
- * every new texture object gets, texture.c), not just RGB.
+ * GL_MODULATE multiplies all four channels, not just RGB (matching
+ * `V3D_TEXENV_MODULATE`, the default `texenv_mode` every new texture object
+ * gets, texture.c). Each texel word already holds two f16 channels, so one
+ * `vfmul` multiplies a whole word pair and writes the packed result straight
+ * to tlb: the four ldtmu words become two instructions, with no widening to
+ * f32 and no scratch registers.
  */
 static const char* g_fragment_shader_multitexture_assembly[] = {
     /* Unit 0: s0/t0 reconstruction + TMU config, byte-for-byte the same
@@ -2154,9 +2891,8 @@ static const char* g_fragment_shader_multitexture_assembly[] = {
     "nop ; fmul r1, r0, rf0 ; wrtmuc",
     "fadd rf6, r1, r5 ; nop ; ldvary.r0",
     "nop ; fmul r1, r0, rf0",
-    "fadd rf5, r1, r5 ; nop",
+    "fadd tmut, r1, r5 ; nop",
     "nop ; nop",
-    "or tmut, rf5, rf5 ; nop",
     "or tmus, rf6, rf6 ; nop", /* triggers unit 0's fetch, queued */
 
     /* Unit 1: s1/t1 reconstruction + TMU config -- same sequence again,
@@ -2166,9 +2902,9 @@ static const char* g_fragment_shader_multitexture_assembly[] = {
     "nop ; fmul r1, r0, rf0 ; wrtmuc",
     "fadd rf17, r1, r5 ; nop ; ldvary.r0",
     "nop ; fmul r1, r0, rf0",
-    "fadd rf16, r1, r5 ; nop",
+    "fadd tmut, r1, r5 ; nop",
     "nop ; nop",
-    "or tmut, rf16, rf16 ; nop ; thrsw", /* last-thrsw signal, part 1 of 2 */
+    "nop ; nop ; thrsw", /* last-thrsw signal, part 1 of 2 */
     "nop ; nop ; thrsw",                  /* last-thrsw signal, part 2 of 2 */
     "or tmus, rf17, rf17 ; nop",          /* triggers unit 1's fetch, queued */
 
@@ -2182,23 +2918,19 @@ static const char* g_fragment_shader_multitexture_assembly[] = {
     /* Unpack unit 0's texel (the sub/fadd trick). */
 
     /* Unpack unit 1's texel. */
-    "sub rf20, rf20, rf20 ; nop",
-    "sub rf21, rf21, rf21 ; nop",
-    "sub rf22, rf22, rf22 ; nop",
-    "sub rf23, rf23, rf23 ; nop",
-    "fadd rf20, rf20, rf19.l ; nop", // unit1 blue
-    "fadd rf21, rf21, rf19.h ; nop", // unit1 green
-    "fadd rf22, rf22, rf18.l ; nop", // unit1 red
-    "fadd rf23, rf23, rf18.h ; nop", // unit1 alpha
+    /* ONE INSTRUCTION EACH, NOT TWO. The mul slot has fmov and it takes an
+     * input unpack, so a single mul-slot move does what zeroing a register
+     * and adding the unpacked half did. The add slot has no move-with-unpack
+     * on V3D 4.2 -- mov/fmov are mul-slot only below 7.1 -- which is why the
+     * sub/fadd idiom is here at all. 8 instructions become 4.
+     *
+     * The same fold applies to the decal and replace variants; this one is
+     * done alone so its counter delta is attributable. */
 
     /* Combine: multiply all 4 channels (GL_MODULATE). */
-    "nop ; fmul rf7, rf4.l, rf20",
-    "nop ; fmul rf8, rf4.h, rf21",
-    "nop ; fmul rf9, rf3.l, rf22",
-    "nop ; fmul rf10, rf3.h, rf23",
 
-    "vfpack tlb, rf7, rf8  ; nop ; thrsw", // final thread-end thrsw
-    "vfpack tlb, rf9, rf10 ; nop",
+    "nop ; vfmul tlb, rf4, rf19 ; thrsw", // final thread-end thrsw
+    "nop ; vfmul tlb, rf3, rf18",
     "nop                   ; nop",
 };
 
@@ -2221,9 +2953,8 @@ static const char* g_fragment_shader_lit_multitexture_assembly[] = {
     "nop ; fmul r1, r0, rf0 ; wrtmuc",
     "fadd rf6, r1, r5 ; nop ; ldvary.r0",
     "nop ; fmul r1, r0, rf0",
-    "fadd rf5, r1, r5 ; nop",
+    "fadd tmut, r1, r5 ; nop",
     "nop ; nop",
-    "or tmut, rf5, rf5 ; nop",
     "or tmus, rf6, rf6 ; nop", /* triggers unit 0's fetch, queued */
 
     /* Unit 1: s1/t1 reconstruction + TMU config -- same sequence again,
@@ -2233,7 +2964,7 @@ static const char* g_fragment_shader_lit_multitexture_assembly[] = {
     "nop ; fmul r1, r0, rf0 ; wrtmuc",
     "fadd rf17, r1, r5 ; nop ; ldvary.r0",
     "nop ; fmul r1, r0, rf0",
-    "fadd rf16, r1, r5 ; nop",
+    "fadd tmut, r1, r5 ; nop",
     /* THE LIT COLOUR, four varyings. ldvary is sequential and the
      * vertex shader emits the colour after both texcoord pairs, so
      * these follow on. Read here, with the other varying reads and
@@ -2251,7 +2982,7 @@ static const char* g_fragment_shader_lit_multitexture_assembly[] = {
     "nop ; fmul r1, r0, rf0",
     "fadd rf27, r1, r5 ; nop",
     "nop ; nop",
-    "or tmut, rf16, rf16 ; nop ; thrsw", /* last-thrsw signal, part 1 of 2 */
+    "nop ; nop ; thrsw", /* last-thrsw signal, part 1 of 2 */
     "nop ; nop ; thrsw",                  /* last-thrsw signal, part 2 of 2 */
     "or tmus, rf17, rf17 ; nop",          /* triggers unit 1's fetch, queued */
 
@@ -2260,28 +2991,19 @@ static const char* g_fragment_shader_lit_multitexture_assembly[] = {
     "nop ; nop ; ldtmu.rf4",  // unit0 blue_green
     "nop ; nop ; ldtmu.rf3",  // unit0 red_alpha
     "nop ; nop ; ldtmu.rf19", // unit1 blue_green
-    "nop ; nop ; ldtmu.rf18", // unit1 red_alpha
+    "nop ; fmul r0, rf4.l, rf19.l ; ldtmu.rf18", // unit1 red_alpha
 
     /* Unpack unit 0's texel (the sub/fadd trick). */
 
     /* Unpack unit 1's texel. */
-    "sub rf20, rf20, rf20 ; nop",
-    "sub rf21, rf21, rf21 ; nop",
-    "sub rf22, rf22, rf22 ; nop",
-    "sub rf23, rf23, rf23 ; nop",
-    "fadd rf20, rf20, rf19.l ; nop", // unit1 blue
-    "fadd rf21, rf21, rf19.h ; nop", // unit1 green
-    "fadd rf22, rf22, rf18.l ; nop", // unit1 red
-    "fadd rf23, rf23, rf18.h ; nop", // unit1 alpha
 
     /* Combine: multiply all 4 channels (GL_MODULATE). */
-    "nop ; fmul r0, rf4.l, rf20",
     "nop ; fmul rf7, r0, rf24",
-    "nop ; fmul r0, rf4.h, rf21",
+    "nop ; fmul r0, rf4.h, rf19.h",
     "nop ; fmul rf8, r0, rf25",
-    "nop ; fmul r0, rf3.l, rf22",
+    "nop ; fmul r0, rf3.l, rf18.l",
     "nop ; fmul rf9, r0, rf26",
-    "nop ; fmul r0, rf3.h, rf23",
+    "nop ; fmul r0, rf3.h, rf18.h",
     "nop ; fmul rf10, r0, rf27",
 
     "vfpack tlb, rf7, rf8  ; nop ; thrsw", // final thread-end thrsw
@@ -2308,59 +3030,44 @@ static const char* g_fragment_shader_multitexture_decal_assembly[] = {
     "nop ; fmul r1, r0, rf0 ; wrtmuc",
     "fadd rf6, r1, r5 ; nop ; ldvary.r0",
     "nop ; fmul r1, r0, rf0",
-    "fadd rf5, r1, r5 ; nop",
+    "fadd tmut, r1, r5 ; nop",
     "nop ; nop",
-    "or tmut, rf5, rf5 ; nop",
     "or tmus, rf6, rf6 ; nop",
 
     "nop ; nop ; ldvary.r0 ; wrtmuc",
     "nop ; fmul r1, r0, rf0 ; wrtmuc",
     "fadd rf17, r1, r5 ; nop ; ldvary.r0",
     "nop ; fmul r1, r0, rf0",
-    "fadd rf16, r1, r5 ; nop",
+    "fadd tmut, r1, r5 ; nop",
     "nop ; nop",
-    "or tmut, rf16, rf16 ; nop ; thrsw",
+    "nop ; nop ; thrsw",
     "nop ; nop ; thrsw",
     "or tmus, rf17, rf17 ; nop",
 
     "nop ; nop ; ldtmu.rf4",
     "nop ; nop ; ldtmu.rf3",
     "nop ; nop ; ldtmu.rf19",
-    "nop ; nop ; ldtmu.rf18",
+    "nop ; fmov rf7, rf4.l ; ldtmu.rf18",
 
-    "sub rf7, rf7, rf7 ; nop",
-    "sub rf8, rf8, rf8 ; nop",
-    "sub rf9, rf9, rf9 ; nop",
-    "sub rf10, rf10, rf10 ; nop",
-    "fadd rf7, rf7, rf4.l ; nop",
-    "fadd rf8, rf8, rf4.h ; nop",
-    "fadd rf9, rf9, rf3.l ; nop",
-    "fadd rf10, rf10, rf3.h ; nop",
+    "nop ; fmov rf8, rf4.h",
+    "nop ; fmov rf9, rf3.l",
 
-    "sub rf20, rf20, rf20 ; nop",
-    "sub rf21, rf21, rf21 ; nop",
-    "sub rf22, rf22, rf22 ; nop",
-    "sub rf23, rf23, rf23 ; nop",
-    "fadd rf20, rf20, rf19.l ; nop",
-    "fadd rf21, rf21, rf19.h ; nop",
-    "fadd rf22, rf22, rf18.l ; nop",
-    "fadd rf23, rf23, rf18.h ; nop",
 
     /* Combine: GL_DECAL -- result.rgb = unit0 + unit1.alpha*(unit1-unit0), result.a = unit0.alpha (rf10, untouched). */
-    "fsub r0, rf20, rf7 ; nop",  // r0 = unit1_blue - unit0_blue
-    "nop ; fmul r0, r0, rf23",    // r0 *= unit1_alpha
+    "fsub r0, rf19.l, rf7 ; nop",  // r0 = unit1_blue - unit0_blue
+    "nop ; fmul r0, r0, rf18.h",    // r0 *= unit1_alpha
     "fadd rf7, rf7, r0 ; nop",    // rf7 = result_blue
 
-    "fsub r0, rf21, rf8 ; nop",
-    "nop ; fmul r0, r0, rf23",
+    "fsub r0, rf19.h, rf8 ; nop",
+    "nop ; fmul r0, r0, rf18.h",
     "fadd rf8, rf8, r0 ; nop",
 
-    "fsub r0, rf22, rf9 ; nop",
-    "nop ; fmul r0, r0, rf23",
+    "fsub r0, rf18.l, rf9 ; nop",
+    "nop ; fmul r0, r0, rf18.h",
     "fadd rf9, rf9, r0 ; nop",
 
     "vfpack tlb, rf7, rf8  ; nop ; thrsw",
-    "vfpack tlb, rf9, rf10 ; nop",
+    "vfpack tlb, rf9, rf3.h ; nop",
     "nop                   ; nop",
 };
 
@@ -2381,43 +3088,31 @@ static const char* g_fragment_shader_multitexture_replace_assembly[] = {
     "nop ; fmul r1, r0, rf0 ; wrtmuc",
     "fadd rf6, r1, r5 ; nop ; ldvary.r0",
     "nop ; fmul r1, r0, rf0",
-    "fadd rf5, r1, r5 ; nop",
+    "fadd tmut, r1, r5 ; nop",
     "nop ; nop",
-    "or tmut, rf5, rf5 ; nop",
     "or tmus, rf6, rf6 ; nop",
 
     "nop ; nop ; ldvary.r0 ; wrtmuc",
     "nop ; fmul r1, r0, rf0 ; wrtmuc",
     "fadd rf17, r1, r5 ; nop ; ldvary.r0",
     "nop ; fmul r1, r0, rf0",
-    "fadd rf16, r1, r5 ; nop",
+    "fadd tmut, r1, r5 ; nop",
     "nop ; nop",
-    "or tmut, rf16, rf16 ; nop ; thrsw",
+    "nop ; nop ; thrsw",
     "nop ; nop ; thrsw",
     "or tmus, rf17, rf17 ; nop",
 
     "nop ; nop ; ldtmu.rf4",
     "nop ; nop ; ldtmu.rf3",
     "nop ; nop ; ldtmu.rf19",
-    "nop ; nop ; ldtmu.rf18",
+    "nop ; fmov rf8, rf4.h ; ldtmu.rf18",
 
-    "sub rf7, rf7, rf7 ; nop",
-    "sub rf8, rf8, rf8 ; nop",
-    "sub rf9, rf9, rf9 ; nop",
-    "sub rf10, rf10, rf10 ; nop",
-    "fadd rf7, rf7, rf4.l ; nop",
-    "fadd rf8, rf8, rf4.h ; nop",
-    "fadd rf9, rf9, rf3.l ; nop",
-    "fadd rf10, rf10, rf3.h ; nop",
+    "nop ; fmov rf10, rf3.h",
 
-    "sub rf20, rf20, rf20 ; nop",
-    "sub rf21, rf21, rf21 ; nop",
-    "sub rf22, rf22, rf22 ; nop",
-    "sub rf23, rf23, rf23 ; nop",
-    "fadd rf20, rf20, rf19.l ; nop",
-    "fadd rf21, rf21, rf19.h ; nop",
-    "fadd rf22, rf22, rf18.l ; nop",
-    "fadd rf23, rf23, rf18.h ; nop",
+    "nop ; fmov rf20, rf19.l",
+    "nop ; fmov rf21, rf19.h",
+    "nop ; fmov rf22, rf18.l",
+    "nop ; fmov rf23, rf18.h",
 
     /* Combine: GL_REPLACE -- unit 0's texel (rf7-10) is discarded, replaced with unit 1's (rf20-23). */
     "or rf7, rf20, rf20 ; nop",
@@ -2425,8 +3120,8 @@ static const char* g_fragment_shader_multitexture_replace_assembly[] = {
     "or rf9, rf22, rf22 ; nop",
     "or rf10, rf23, rf23 ; nop",
 
-    "vfpack tlb, rf7, rf8  ; nop ; thrsw",
-    "vfpack tlb, rf9, rf10 ; nop",
+    "vfpack tlb, rf4.l, rf8  ; nop ; thrsw",
+    "vfpack tlb, rf3.l, rf10 ; nop",
     "nop                   ; nop",
 };
 
@@ -2734,8 +3429,7 @@ static const char* g_fragment_shader_textured_fog_assembly[] = {
     "nop ; nop ; ldunifrf.rf20",
     "nop ; nop ; ldunifrf.rf21",
     "nop ; nop ; ldunifrf.rf22",
-    "nop ; nop ; ldunifrf.rf23",
-    "nop ; fmul rf7, rf4.l, rf20",  // rf7  = blue  * glColor
+    "nop ; fmul rf7, rf4.l, rf20 ; ldunifrf.rf23",
     "nop ; fmul rf8, rf4.h, rf21",  // rf8  = green * glColor
     "nop ; fmul rf9, rf3.l, rf22",  // rf9  = red   * glColor
     "nop ; fmul rf10, rf3.h, rf23 ; ldunifrf.rf11", // rf10 = alpha * glColor
@@ -2761,12 +3455,10 @@ static const char* g_fragment_shader_textured_fog_assembly[] = {
     "nop ; nop",                            // SFU latency
     "nop ; nop ; ldunifrf.rf12",             // M
     "nop ; fmul rf11, rf11, rf12",
-    "or rf13, 0x3f800000, 0x3f800000 ; nop",
-    "fsub rf13, rf13, rf12 ; nop",             // 1-M
+    "fsub rf13, 0x3f800000, rf12 ; nop",             // 1-M
     "nop ; fmul rf13, rf13, r4",
     "fadd rf11, rf11, rf13 ; nop",             // fog factor
-    "sub rf12, rf12, rf12 ; nop",
-    "fmax rf11, rf11, rf12 ; nop",
+    "fmax rf11, rf11, 0 ; nop",
     "or rf12, 0x3f800000, 0x3f800000 ; nop",
     "fmin rf11, rf11, rf12 ; nop ; ldunifrf.rf12",             // clamped to [0,1]
     "fsub rf7, rf7, rf12 ; nop",
@@ -3482,12 +4174,10 @@ static const char* g_fragment_shader_untextured_fog_alphatest_assembly[] = {
     "nop ; nop",                            // SFU latency
     "nop ; nop ; ldunifrf.rf4",             // M
     "nop ; fmul rf3, rf3, rf4",
-    "or rf5, 0x3f800000, 0x3f800000 ; nop",
-    "fsub rf5, rf5, rf4 ; nop",             // 1-M
+    "fsub rf5, 0x3f800000, rf4 ; nop",             // 1-M
     "nop ; fmul rf5, rf5, r4",
     "fadd rf3, rf3, rf5 ; nop",             // fog factor
-    "sub rf4, rf4, rf4 ; nop",
-    "fmax rf3, rf3, rf4 ; nop",
+    "fmax rf3, rf3, 0 ; nop",
     "or rf4, 0x3f800000, 0x3f800000 ; nop",
     "fmin rf3, rf3, rf4 ; nop ; ldunifrf.rf4",             // clamped to [0,1]
     "fsub rf7, rf7, rf4 ; nop",
@@ -3574,12 +4264,10 @@ static const char* g_fragment_shader_textured_fog_alphatest_assembly[] = {
     "nop ; nop",                            // SFU latency
     "nop ; nop ; ldunifrf.rf12",             // M
     "nop ; fmul rf11, rf11, rf12",
-    "or rf13, 0x3f800000, 0x3f800000 ; nop",
-    "fsub rf13, rf13, rf12 ; nop",             // 1-M
+    "fsub rf13, 0x3f800000, rf12 ; nop",             // 1-M
     "nop ; fmul rf13, rf13, r4",
     "fadd rf11, rf11, rf13 ; nop",             // fog factor
-    "sub rf12, rf12, rf12 ; nop",
-    "fmax rf11, rf11, rf12 ; nop",
+    "fmax rf11, rf11, 0 ; nop",
     "or rf12, 0x3f800000, 0x3f800000 ; nop",
     "fmin rf11, rf11, rf12 ; nop ; ldunifrf.rf12",             // clamped to [0,1]
     "fsub rf7, rf7, rf12 ; nop",
@@ -3645,12 +4333,10 @@ static const char* g_fragment_shader_untextured_fog_alphatest_greater_assembly[]
     "nop ; nop",                            // SFU latency
     "nop ; nop ; ldunifrf.rf4",             // M
     "nop ; fmul rf3, rf3, rf4",
-    "or rf5, 0x3f800000, 0x3f800000 ; nop",
-    "fsub rf5, rf5, rf4 ; nop",             // 1-M
+    "fsub rf5, 0x3f800000, rf4 ; nop",             // 1-M
     "nop ; fmul rf5, rf5, r4",
     "fadd rf3, rf3, rf5 ; nop",             // fog factor
-    "sub rf4, rf4, rf4 ; nop",
-    "fmax rf3, rf3, rf4 ; nop",
+    "fmax rf3, rf3, 0 ; nop",
     "or rf4, 0x3f800000, 0x3f800000 ; nop",
     "fmin rf3, rf3, rf4 ; nop ; ldunifrf.rf4",             // clamped to [0,1]
     "fsub rf7, rf7, rf4 ; nop",
@@ -3737,12 +4423,10 @@ static const char* g_fragment_shader_textured_fog_alphatest_greater_assembly[] =
     "nop ; nop",                            // SFU latency
     "nop ; nop ; ldunifrf.rf12",             // M
     "nop ; fmul rf11, rf11, rf12",
-    "or rf13, 0x3f800000, 0x3f800000 ; nop",
-    "fsub rf13, rf13, rf12 ; nop",             // 1-M
+    "fsub rf13, 0x3f800000, rf12 ; nop",             // 1-M
     "nop ; fmul rf13, rf13, r4",
     "fadd rf11, rf11, rf13 ; nop",             // fog factor
-    "sub rf12, rf12, rf12 ; nop",
-    "fmax rf11, rf11, rf12 ; nop",
+    "fmax rf11, rf11, 0 ; nop",
     "or rf12, 0x3f800000, 0x3f800000 ; nop",
     "fmin rf11, rf11, rf12 ; nop ; ldunifrf.rf12",             // clamped to [0,1]
     "fsub rf7, rf7, rf12 ; nop",
@@ -3808,12 +4492,10 @@ static const char* g_fragment_shader_untextured_fog_alphatest_less_assembly[] = 
     "nop ; nop",                            // SFU latency
     "nop ; nop ; ldunifrf.rf4",             // M
     "nop ; fmul rf3, rf3, rf4",
-    "or rf5, 0x3f800000, 0x3f800000 ; nop",
-    "fsub rf5, rf5, rf4 ; nop",             // 1-M
+    "fsub rf5, 0x3f800000, rf4 ; nop",             // 1-M
     "nop ; fmul rf5, rf5, r4",
     "fadd rf3, rf3, rf5 ; nop",             // fog factor
-    "sub rf4, rf4, rf4 ; nop",
-    "fmax rf3, rf3, rf4 ; nop",
+    "fmax rf3, rf3, 0 ; nop",
     "or rf4, 0x3f800000, 0x3f800000 ; nop",
     "fmin rf3, rf3, rf4 ; nop ; ldunifrf.rf4",             // clamped to [0,1]
     "fsub rf7, rf7, rf4 ; nop",
@@ -3900,12 +4582,10 @@ static const char* g_fragment_shader_textured_fog_alphatest_less_assembly[] = {
     "nop ; nop",                            // SFU latency
     "nop ; nop ; ldunifrf.rf12",             // M
     "nop ; fmul rf11, rf11, rf12",
-    "or rf13, 0x3f800000, 0x3f800000 ; nop",
-    "fsub rf13, rf13, rf12 ; nop",             // 1-M
+    "fsub rf13, 0x3f800000, rf12 ; nop",             // 1-M
     "nop ; fmul rf13, rf13, r4",
     "fadd rf11, rf11, rf13 ; nop",             // fog factor
-    "sub rf12, rf12, rf12 ; nop",
-    "fmax rf11, rf11, rf12 ; nop",
+    "fmax rf11, rf11, 0 ; nop",
     "or rf12, 0x3f800000, 0x3f800000 ; nop",
     "fmin rf11, rf11, rf12 ; nop ; ldunifrf.rf12",             // clamped to [0,1]
     "fsub rf7, rf7, rf12 ; nop",
@@ -3971,12 +4651,10 @@ static const char* g_fragment_shader_untextured_fog_alphatest_equal_assembly[] =
     "nop ; nop",                            // SFU latency
     "nop ; nop ; ldunifrf.rf4",             // M
     "nop ; fmul rf3, rf3, rf4",
-    "or rf5, 0x3f800000, 0x3f800000 ; nop",
-    "fsub rf5, rf5, rf4 ; nop",             // 1-M
+    "fsub rf5, 0x3f800000, rf4 ; nop",             // 1-M
     "nop ; fmul rf5, rf5, r4",
     "fadd rf3, rf3, rf5 ; nop",             // fog factor
-    "sub rf4, rf4, rf4 ; nop",
-    "fmax rf3, rf3, rf4 ; nop",
+    "fmax rf3, rf3, 0 ; nop",
     "or rf4, 0x3f800000, 0x3f800000 ; nop",
     "fmin rf3, rf3, rf4 ; nop ; ldunifrf.rf4",             // clamped to [0,1]
     "fsub rf7, rf7, rf4 ; nop",
@@ -4063,12 +4741,10 @@ static const char* g_fragment_shader_textured_fog_alphatest_equal_assembly[] = {
     "nop ; nop",                            // SFU latency
     "nop ; nop ; ldunifrf.rf12",             // M
     "nop ; fmul rf11, rf11, rf12",
-    "or rf13, 0x3f800000, 0x3f800000 ; nop",
-    "fsub rf13, rf13, rf12 ; nop",             // 1-M
+    "fsub rf13, 0x3f800000, rf12 ; nop",             // 1-M
     "nop ; fmul rf13, rf13, r4",
     "fadd rf11, rf11, rf13 ; nop",             // fog factor
-    "sub rf12, rf12, rf12 ; nop",
-    "fmax rf11, rf11, rf12 ; nop",
+    "fmax rf11, rf11, 0 ; nop",
     "or rf12, 0x3f800000, 0x3f800000 ; nop",
     "fmin rf11, rf11, rf12 ; nop ; ldunifrf.rf12",             // clamped to [0,1]
     "fsub rf7, rf7, rf12 ; nop",
@@ -4134,12 +4810,10 @@ static const char* g_fragment_shader_untextured_fog_alphatest_lequal_assembly[] 
     "nop ; nop",                            // SFU latency
     "nop ; nop ; ldunifrf.rf4",             // M
     "nop ; fmul rf3, rf3, rf4",
-    "or rf5, 0x3f800000, 0x3f800000 ; nop",
-    "fsub rf5, rf5, rf4 ; nop",             // 1-M
+    "fsub rf5, 0x3f800000, rf4 ; nop",             // 1-M
     "nop ; fmul rf5, rf5, r4",
     "fadd rf3, rf3, rf5 ; nop",             // fog factor
-    "sub rf4, rf4, rf4 ; nop",
-    "fmax rf3, rf3, rf4 ; nop",
+    "fmax rf3, rf3, 0 ; nop",
     "or rf4, 0x3f800000, 0x3f800000 ; nop",
     "fmin rf3, rf3, rf4 ; nop ; ldunifrf.rf4",             // clamped to [0,1]
     "fsub rf7, rf7, rf4 ; nop",
@@ -4226,12 +4900,10 @@ static const char* g_fragment_shader_textured_fog_alphatest_lequal_assembly[] = 
     "nop ; nop",                            // SFU latency
     "nop ; nop ; ldunifrf.rf12",             // M
     "nop ; fmul rf11, rf11, rf12",
-    "or rf13, 0x3f800000, 0x3f800000 ; nop",
-    "fsub rf13, rf13, rf12 ; nop",             // 1-M
+    "fsub rf13, 0x3f800000, rf12 ; nop",             // 1-M
     "nop ; fmul rf13, rf13, r4",
     "fadd rf11, rf11, rf13 ; nop",             // fog factor
-    "sub rf12, rf12, rf12 ; nop",
-    "fmax rf11, rf11, rf12 ; nop",
+    "fmax rf11, rf11, 0 ; nop",
     "or rf12, 0x3f800000, 0x3f800000 ; nop",
     "fmin rf11, rf11, rf12 ; nop ; ldunifrf.rf12",             // clamped to [0,1]
     "fsub rf7, rf7, rf12 ; nop",
@@ -4297,12 +4969,10 @@ static const char* g_fragment_shader_untextured_fog_alphatest_notequal_assembly[
     "nop ; nop",                            // SFU latency
     "nop ; nop ; ldunifrf.rf4",             // M
     "nop ; fmul rf3, rf3, rf4",
-    "or rf5, 0x3f800000, 0x3f800000 ; nop",
-    "fsub rf5, rf5, rf4 ; nop",             // 1-M
+    "fsub rf5, 0x3f800000, rf4 ; nop",             // 1-M
     "nop ; fmul rf5, rf5, r4",
     "fadd rf3, rf3, rf5 ; nop",             // fog factor
-    "sub rf4, rf4, rf4 ; nop",
-    "fmax rf3, rf3, rf4 ; nop",
+    "fmax rf3, rf3, 0 ; nop",
     "or rf4, 0x3f800000, 0x3f800000 ; nop",
     "fmin rf3, rf3, rf4 ; nop ; ldunifrf.rf4",             // clamped to [0,1]
     "fsub rf7, rf7, rf4 ; nop",
@@ -4389,12 +5059,10 @@ static const char* g_fragment_shader_textured_fog_alphatest_notequal_assembly[] 
     "nop ; nop",                            // SFU latency
     "nop ; nop ; ldunifrf.rf12",             // M
     "nop ; fmul rf11, rf11, rf12",
-    "or rf13, 0x3f800000, 0x3f800000 ; nop",
-    "fsub rf13, rf13, rf12 ; nop",             // 1-M
+    "fsub rf13, 0x3f800000, rf12 ; nop",             // 1-M
     "nop ; fmul rf13, rf13, r4",
     "fadd rf11, rf11, rf13 ; nop",             // fog factor
-    "sub rf12, rf12, rf12 ; nop",
-    "fmax rf11, rf11, rf12 ; nop",
+    "fmax rf11, rf11, 0 ; nop",
     "or rf12, 0x3f800000, 0x3f800000 ; nop",
     "fmin rf11, rf11, rf12 ; nop ; ldunifrf.rf12",             // clamped to [0,1]
     "fsub rf7, rf7, rf12 ; nop",
@@ -4460,12 +5128,10 @@ static const char* g_fragment_shader_untextured_fog_alphatest_never_assembly[] =
     "nop ; nop",                            // SFU latency
     "nop ; nop ; ldunifrf.rf4",             // M
     "nop ; fmul rf3, rf3, rf4",
-    "or rf5, 0x3f800000, 0x3f800000 ; nop",
-    "fsub rf5, rf5, rf4 ; nop",             // 1-M
+    "fsub rf5, 0x3f800000, rf4 ; nop",             // 1-M
     "nop ; fmul rf5, rf5, r4",
     "fadd rf3, rf3, rf5 ; nop",             // fog factor
-    "sub rf4, rf4, rf4 ; nop",
-    "fmax rf3, rf3, rf4 ; nop",
+    "fmax rf3, rf3, 0 ; nop",
     "or rf4, 0x3f800000, 0x3f800000 ; nop",
     "fmin rf3, rf3, rf4 ; nop ; ldunifrf.rf4",             // clamped to [0,1]
     "fsub rf7, rf7, rf4 ; nop",
@@ -4551,12 +5217,10 @@ static const char* g_fragment_shader_textured_fog_alphatest_never_assembly[] = {
     "nop ; nop",                            // SFU latency
     "nop ; nop ; ldunifrf.rf12",             // M
     "nop ; fmul rf11, rf11, rf12",
-    "or rf13, 0x3f800000, 0x3f800000 ; nop",
-    "fsub rf13, rf13, rf12 ; nop",             // 1-M
+    "fsub rf13, 0x3f800000, rf12 ; nop",             // 1-M
     "nop ; fmul rf13, rf13, r4",
     "fadd rf11, rf11, rf13 ; nop",             // fog factor
-    "sub rf12, rf12, rf12 ; nop",
-    "fmax rf11, rf11, rf12 ; nop",
+    "fmax rf11, rf11, 0 ; nop",
     "or rf12, 0x3f800000, 0x3f800000 ; nop",
     "fmin rf11, rf11, rf12 ; nop ; ldunifrf.rf12",             // clamped to [0,1]
     "fsub rf7, rf7, rf12 ; nop",
@@ -4641,12 +5305,10 @@ static const char* g_fragment_shader_untextured_smooth_fog_assembly[] = {
     "nop ; nop",                            // SFU latency
     "nop ; nop ; ldunifrf.rf4",             // M
     "nop ; fmul rf3, rf3, rf4",
-    "or rf5, 0x3f800000, 0x3f800000 ; nop",
-    "fsub rf5, rf5, rf4 ; nop",             // 1-M
+    "fsub rf5, 0x3f800000, rf4 ; nop",             // 1-M
     "nop ; fmul rf5, rf5, r4",
     "fadd rf3, rf3, rf5 ; nop",             // fog factor
-    "sub rf4, rf4, rf4 ; nop",
-    "fmax rf3, rf3, rf4 ; nop",
+    "fmax rf3, rf3, 0 ; nop",
     "or rf4, 0x3f800000, 0x3f800000 ; nop",
     "fmin rf3, rf3, rf4 ; nop ; ldunifrf.rf4",             // clamped to [0,1]
     "fsub rf7, rf7, rf4 ; nop",
@@ -4897,12 +5559,10 @@ static const char* g_fragment_shader_untextured_smooth_fog_alphatest_assembly[] 
     "nop ; nop",
     "nop ; nop ; ldunifrf.rf4",
     "nop ; fmul rf3, rf3, rf4",
-    "or rf5, 0x3f800000, 0x3f800000 ; nop",
-    "fsub rf5, rf5, rf4 ; nop",
+    "fsub rf5, 0x3f800000, rf4 ; nop",
     "nop ; fmul rf5, rf5, r4",
     "fadd rf3, rf3, rf5 ; nop",
-    "sub rf4, rf4, rf4 ; nop",
-    "fmax rf3, rf3, rf4 ; nop",
+    "fmax rf3, rf3, 0 ; nop",
     "or rf4, 0x3f800000, 0x3f800000 ; nop",
     "fmin rf3, rf3, rf4 ; nop ; ldunifrf.rf4",
     "fsub rf7, rf7, rf4 ; nop",
@@ -4953,12 +5613,10 @@ static const char* g_fragment_shader_untextured_smooth_fog_alphatest_greater_ass
     "nop ; nop",
     "nop ; nop ; ldunifrf.rf4",
     "nop ; fmul rf3, rf3, rf4",
-    "or rf5, 0x3f800000, 0x3f800000 ; nop",
-    "fsub rf5, rf5, rf4 ; nop",
+    "fsub rf5, 0x3f800000, rf4 ; nop",
     "nop ; fmul rf5, rf5, r4",
     "fadd rf3, rf3, rf5 ; nop",
-    "sub rf4, rf4, rf4 ; nop",
-    "fmax rf3, rf3, rf4 ; nop",
+    "fmax rf3, rf3, 0 ; nop",
     "or rf4, 0x3f800000, 0x3f800000 ; nop",
     "fmin rf3, rf3, rf4 ; nop ; ldunifrf.rf4",
     "fsub rf7, rf7, rf4 ; nop",
@@ -5009,12 +5667,10 @@ static const char* g_fragment_shader_untextured_smooth_fog_alphatest_less_assemb
     "nop ; nop",
     "nop ; nop ; ldunifrf.rf4",
     "nop ; fmul rf3, rf3, rf4",
-    "or rf5, 0x3f800000, 0x3f800000 ; nop",
-    "fsub rf5, rf5, rf4 ; nop",
+    "fsub rf5, 0x3f800000, rf4 ; nop",
     "nop ; fmul rf5, rf5, r4",
     "fadd rf3, rf3, rf5 ; nop",
-    "sub rf4, rf4, rf4 ; nop",
-    "fmax rf3, rf3, rf4 ; nop",
+    "fmax rf3, rf3, 0 ; nop",
     "or rf4, 0x3f800000, 0x3f800000 ; nop",
     "fmin rf3, rf3, rf4 ; nop ; ldunifrf.rf4",
     "fsub rf7, rf7, rf4 ; nop",
@@ -5065,12 +5721,10 @@ static const char* g_fragment_shader_untextured_smooth_fog_alphatest_equal_assem
     "nop ; nop",
     "nop ; nop ; ldunifrf.rf4",
     "nop ; fmul rf3, rf3, rf4",
-    "or rf5, 0x3f800000, 0x3f800000 ; nop",
-    "fsub rf5, rf5, rf4 ; nop",
+    "fsub rf5, 0x3f800000, rf4 ; nop",
     "nop ; fmul rf5, rf5, r4",
     "fadd rf3, rf3, rf5 ; nop",
-    "sub rf4, rf4, rf4 ; nop",
-    "fmax rf3, rf3, rf4 ; nop",
+    "fmax rf3, rf3, 0 ; nop",
     "or rf4, 0x3f800000, 0x3f800000 ; nop",
     "fmin rf3, rf3, rf4 ; nop ; ldunifrf.rf4",
     "fsub rf7, rf7, rf4 ; nop",
@@ -5121,12 +5775,10 @@ static const char* g_fragment_shader_untextured_smooth_fog_alphatest_lequal_asse
     "nop ; nop",
     "nop ; nop ; ldunifrf.rf4",
     "nop ; fmul rf3, rf3, rf4",
-    "or rf5, 0x3f800000, 0x3f800000 ; nop",
-    "fsub rf5, rf5, rf4 ; nop",
+    "fsub rf5, 0x3f800000, rf4 ; nop",
     "nop ; fmul rf5, rf5, r4",
     "fadd rf3, rf3, rf5 ; nop",
-    "sub rf4, rf4, rf4 ; nop",
-    "fmax rf3, rf3, rf4 ; nop",
+    "fmax rf3, rf3, 0 ; nop",
     "or rf4, 0x3f800000, 0x3f800000 ; nop",
     "fmin rf3, rf3, rf4 ; nop ; ldunifrf.rf4",
     "fsub rf7, rf7, rf4 ; nop",
@@ -5177,12 +5829,10 @@ static const char* g_fragment_shader_untextured_smooth_fog_alphatest_notequal_as
     "nop ; nop",
     "nop ; nop ; ldunifrf.rf4",
     "nop ; fmul rf3, rf3, rf4",
-    "or rf5, 0x3f800000, 0x3f800000 ; nop",
-    "fsub rf5, rf5, rf4 ; nop",
+    "fsub rf5, 0x3f800000, rf4 ; nop",
     "nop ; fmul rf5, rf5, r4",
     "fadd rf3, rf3, rf5 ; nop",
-    "sub rf4, rf4, rf4 ; nop",
-    "fmax rf3, rf3, rf4 ; nop",
+    "fmax rf3, rf3, 0 ; nop",
     "or rf4, 0x3f800000, 0x3f800000 ; nop",
     "fmin rf3, rf3, rf4 ; nop ; ldunifrf.rf4",
     "fsub rf7, rf7, rf4 ; nop",
@@ -5233,12 +5883,10 @@ static const char* g_fragment_shader_untextured_smooth_fog_alphatest_never_assem
     "nop ; nop",
     "nop ; nop ; ldunifrf.rf4",
     "nop ; fmul rf3, rf3, rf4",
-    "or rf5, 0x3f800000, 0x3f800000 ; nop",
-    "fsub rf5, rf5, rf4 ; nop",
+    "fsub rf5, 0x3f800000, rf4 ; nop",
     "nop ; fmul rf5, rf5, r4",
     "fadd rf3, rf3, rf5 ; nop",
-    "sub rf4, rf4, rf4 ; nop",
-    "fmax rf3, rf3, rf4 ; nop",
+    "fmax rf3, rf3, 0 ; nop",
     "or rf4, 0x3f800000, 0x3f800000 ; nop",
     "fmin rf3, rf3, rf4 ; nop ; ldunifrf.rf4",
     "fsub rf7, rf7, rf4 ; nop",
@@ -5312,12 +5960,10 @@ static const char* g_fragment_shader_textured_smooth_fog_assembly[] = {
     "nop ; nop",                            // SFU latency
     "nop ; nop ; ldunifrf.rf12",             // M
     "nop ; fmul rf11, rf11, rf12",
-    "or rf13, 0x3f800000, 0x3f800000 ; nop",
-    "fsub rf13, rf13, rf12 ; nop",             // 1-M
+    "fsub rf13, 0x3f800000, rf12 ; nop",             // 1-M
     "nop ; fmul rf13, rf13, r4",
     "fadd rf11, rf11, rf13 ; nop",             // fog factor
-    "sub rf12, rf12, rf12 ; nop",
-    "fmax rf11, rf11, rf12 ; nop",
+    "fmax rf11, rf11, 0 ; nop",
     "or rf12, 0x3f800000, 0x3f800000 ; nop",
     "fmin rf11, rf11, rf12 ; nop ; ldunifrf.rf12",             // clamped to [0,1]
     "fsub rf7, rf7, rf12 ; nop",
@@ -5385,12 +6031,10 @@ static const char* g_fragment_shader_textured_smooth_fog_alphatest_assembly[] = 
     "nop ; nop",                            // SFU latency
     "nop ; nop ; ldunifrf.rf12",             // M
     "nop ; fmul rf11, rf11, rf12",
-    "or rf13, 0x3f800000, 0x3f800000 ; nop",
-    "fsub rf13, rf13, rf12 ; nop",             // 1-M
+    "fsub rf13, 0x3f800000, rf12 ; nop",             // 1-M
     "nop ; fmul rf13, rf13, r4",
     "fadd rf11, rf11, rf13 ; nop",             // fog factor
-    "sub rf12, rf12, rf12 ; nop",
-    "fmax rf11, rf11, rf12 ; nop",
+    "fmax rf11, rf11, 0 ; nop",
     "or rf12, 0x3f800000, 0x3f800000 ; nop",
     "fmin rf11, rf11, rf12 ; nop ; ldunifrf.rf12",             // clamped to [0,1]
     "fsub rf7, rf7, rf12 ; nop",
@@ -5469,12 +6113,10 @@ static const char* g_fragment_shader_textured_smooth_fog_alphatest_greater_assem
     "nop ; nop",                            // SFU latency
     "nop ; nop ; ldunifrf.rf12",             // M
     "nop ; fmul rf11, rf11, rf12",
-    "or rf13, 0x3f800000, 0x3f800000 ; nop",
-    "fsub rf13, rf13, rf12 ; nop",             // 1-M
+    "fsub rf13, 0x3f800000, rf12 ; nop",             // 1-M
     "nop ; fmul rf13, rf13, r4",
     "fadd rf11, rf11, rf13 ; nop",             // fog factor
-    "sub rf12, rf12, rf12 ; nop",
-    "fmax rf11, rf11, rf12 ; nop",
+    "fmax rf11, rf11, 0 ; nop",
     "or rf12, 0x3f800000, 0x3f800000 ; nop",
     "fmin rf11, rf11, rf12 ; nop ; ldunifrf.rf12",             // clamped to [0,1]
     "fsub rf7, rf7, rf12 ; nop",
@@ -5553,12 +6195,10 @@ static const char* g_fragment_shader_textured_smooth_fog_alphatest_less_assembly
     "nop ; nop",                            // SFU latency
     "nop ; nop ; ldunifrf.rf12",             // M
     "nop ; fmul rf11, rf11, rf12",
-    "or rf13, 0x3f800000, 0x3f800000 ; nop",
-    "fsub rf13, rf13, rf12 ; nop",             // 1-M
+    "fsub rf13, 0x3f800000, rf12 ; nop",             // 1-M
     "nop ; fmul rf13, rf13, r4",
     "fadd rf11, rf11, rf13 ; nop",             // fog factor
-    "sub rf12, rf12, rf12 ; nop",
-    "fmax rf11, rf11, rf12 ; nop",
+    "fmax rf11, rf11, 0 ; nop",
     "or rf12, 0x3f800000, 0x3f800000 ; nop",
     "fmin rf11, rf11, rf12 ; nop ; ldunifrf.rf12",             // clamped to [0,1]
     "fsub rf7, rf7, rf12 ; nop",
@@ -5637,12 +6277,10 @@ static const char* g_fragment_shader_textured_smooth_fog_alphatest_equal_assembl
     "nop ; nop",                            // SFU latency
     "nop ; nop ; ldunifrf.rf12",             // M
     "nop ; fmul rf11, rf11, rf12",
-    "or rf13, 0x3f800000, 0x3f800000 ; nop",
-    "fsub rf13, rf13, rf12 ; nop",             // 1-M
+    "fsub rf13, 0x3f800000, rf12 ; nop",             // 1-M
     "nop ; fmul rf13, rf13, r4",
     "fadd rf11, rf11, rf13 ; nop",             // fog factor
-    "sub rf12, rf12, rf12 ; nop",
-    "fmax rf11, rf11, rf12 ; nop",
+    "fmax rf11, rf11, 0 ; nop",
     "or rf12, 0x3f800000, 0x3f800000 ; nop",
     "fmin rf11, rf11, rf12 ; nop ; ldunifrf.rf12",             // clamped to [0,1]
     "fsub rf7, rf7, rf12 ; nop",
@@ -5721,12 +6359,10 @@ static const char* g_fragment_shader_textured_smooth_fog_alphatest_lequal_assemb
     "nop ; nop",                            // SFU latency
     "nop ; nop ; ldunifrf.rf12",             // M
     "nop ; fmul rf11, rf11, rf12",
-    "or rf13, 0x3f800000, 0x3f800000 ; nop",
-    "fsub rf13, rf13, rf12 ; nop",             // 1-M
+    "fsub rf13, 0x3f800000, rf12 ; nop",             // 1-M
     "nop ; fmul rf13, rf13, r4",
     "fadd rf11, rf11, rf13 ; nop",             // fog factor
-    "sub rf12, rf12, rf12 ; nop",
-    "fmax rf11, rf11, rf12 ; nop",
+    "fmax rf11, rf11, 0 ; nop",
     "or rf12, 0x3f800000, 0x3f800000 ; nop",
     "fmin rf11, rf11, rf12 ; nop ; ldunifrf.rf12",             // clamped to [0,1]
     "fsub rf7, rf7, rf12 ; nop",
@@ -5805,12 +6441,10 @@ static const char* g_fragment_shader_textured_smooth_fog_alphatest_notequal_asse
     "nop ; nop",                            // SFU latency
     "nop ; nop ; ldunifrf.rf12",             // M
     "nop ; fmul rf11, rf11, rf12",
-    "or rf13, 0x3f800000, 0x3f800000 ; nop",
-    "fsub rf13, rf13, rf12 ; nop",             // 1-M
+    "fsub rf13, 0x3f800000, rf12 ; nop",             // 1-M
     "nop ; fmul rf13, rf13, r4",
     "fadd rf11, rf11, rf13 ; nop",             // fog factor
-    "sub rf12, rf12, rf12 ; nop",
-    "fmax rf11, rf11, rf12 ; nop",
+    "fmax rf11, rf11, 0 ; nop",
     "or rf12, 0x3f800000, 0x3f800000 ; nop",
     "fmin rf11, rf11, rf12 ; nop ; ldunifrf.rf12",             // clamped to [0,1]
     "fsub rf7, rf7, rf12 ; nop",
@@ -5889,12 +6523,10 @@ static const char* g_fragment_shader_textured_smooth_fog_alphatest_never_assembl
     "nop ; nop",                            // SFU latency
     "nop ; nop ; ldunifrf.rf12",             // M
     "nop ; fmul rf11, rf11, rf12",
-    "or rf13, 0x3f800000, 0x3f800000 ; nop",
-    "fsub rf13, rf13, rf12 ; nop",             // 1-M
+    "fsub rf13, 0x3f800000, rf12 ; nop",             // 1-M
     "nop ; fmul rf13, rf13, r4",
     "fadd rf11, rf11, rf13 ; nop",             // fog factor
-    "sub rf12, rf12, rf12 ; nop",
-    "fmax rf11, rf11, rf12 ; nop",
+    "fmax rf11, rf11, 0 ; nop",
     "or rf12, 0x3f800000, 0x3f800000 ; nop",
     "fmin rf11, rf11, rf12 ; nop ; ldunifrf.rf12",             // clamped to [0,1]
     "fsub rf7, rf7, rf12 ; nop",
@@ -5948,35 +6580,25 @@ static const char* g_fragment_shader_multitexture_fog_assembly[] = {
     "nop ; fmul r1, r0, rf0 ; wrtmuc",
     "fadd rf6, r1, r5 ; nop ; ldvary.r0",
     "nop ; fmul r1, r0, rf0",
-    "fadd rf5, r1, r5 ; nop",
+    "fadd tmut, r1, r5 ; nop",
     "nop ; nop",
-    "or tmut, rf5, rf5 ; nop",
     "or tmus, rf6, rf6 ; nop", /* triggers unit 0's fetch, queued */
     "nop ; nop ; ldvary.r0 ; wrtmuc",
     "nop ; fmul r1, r0, rf0 ; wrtmuc",
     "fadd rf17, r1, r5 ; nop ; ldvary.r0",
     "nop ; fmul r1, r0, rf0",
-    "fadd rf16, r1, r5 ; nop",
+    "fadd tmut, r1, r5 ; nop",
     "nop ; nop",
-    "or tmut, rf16, rf16 ; nop ; thrsw", /* last-thrsw signal, part 1 of 2 */
+    "nop ; nop ; thrsw", /* last-thrsw signal, part 1 of 2 */
     "nop ; nop ; thrsw",                  /* last-thrsw signal, part 2 of 2 */
     "or tmus, rf17, rf17 ; nop",          /* triggers unit 1's fetch, queued */
     "nop ; nop ; ldtmu.rf4",  // unit0 blue_green
     "nop ; nop ; ldtmu.rf3",  // unit0 red_alpha
     "nop ; nop ; ldtmu.rf19", // unit1 blue_green
-    "nop ; nop ; ldtmu.rf18", // unit1 red_alpha
-    "sub rf20, rf20, rf20 ; nop",
-    "sub rf21, rf21, rf21 ; nop",
-    "sub rf22, rf22, rf22 ; nop",
-    "sub rf23, rf23, rf23 ; nop",
-    "fadd rf20, rf20, rf19.l ; nop", // unit1 blue
-    "fadd rf21, rf21, rf19.h ; nop", // unit1 green
-    "fadd rf22, rf22, rf18.l ; nop", // unit1 red
-    "fadd rf23, rf23, rf18.h ; nop", // unit1 alpha
-    "nop ; fmul rf7, rf4.l, rf20",
-    "nop ; fmul rf8, rf4.h, rf21",
-    "nop ; fmul rf9, rf3.l, rf22",
-    "nop ; fmul rf10, rf3.h, rf23 ; ldunifrf.rf11",
+    "nop ; fmul rf7, rf4.l, rf19.l ; ldtmu.rf18", // unit1 red_alpha
+    "nop ; fmul rf8, rf4.h, rf19.h",
+    "nop ; fmul rf9, rf3.l, rf18.l",
+    "nop ; fmul rf10, rf3.h, rf18.h ; ldunifrf.rf11",
     /* Unified fog factor: all three GL modes from uniforms.
      *     f = M*(A + B*c) + (1-M) * 2^(C*c + D*c*c),   c = rf0 = eye distance
      * LINEAR sets M=1 with A,B from start/end; EXP sets C=-d*log2(e); EXP2
@@ -5998,12 +6620,10 @@ static const char* g_fragment_shader_multitexture_fog_assembly[] = {
     "nop ; nop",                            // SFU latency
     "nop ; nop ; ldunifrf.rf12",             // M
     "nop ; fmul rf11, rf11, rf12",
-    "or rf13, 0x3f800000, 0x3f800000 ; nop",
-    "fsub rf13, rf13, rf12 ; nop",             // 1-M
+    "fsub rf13, 0x3f800000, rf12 ; nop",             // 1-M
     "nop ; fmul rf13, rf13, r4",
     "fadd rf11, rf11, rf13 ; nop",             // fog factor
-    "sub rf12, rf12, rf12 ; nop",
-    "fmax rf11, rf11, rf12 ; nop",
+    "fmax rf11, rf11, 0 ; nop",
     "or rf12, 0x3f800000, 0x3f800000 ; nop",
     "fmin rf11, rf11, rf12 ; nop ; ldunifrf.rf12",             // clamped to [0,1]
     "fsub rf7, rf7, rf12 ; nop",
@@ -6035,47 +6655,32 @@ static const char* g_fragment_shader_multitexture_decal_fog_assembly[] = {
     "nop ; fmul r1, r0, rf0 ; wrtmuc",
     "fadd rf6, r1, r5 ; nop ; ldvary.r0",
     "nop ; fmul r1, r0, rf0",
-    "fadd rf5, r1, r5 ; nop",
+    "fadd tmut, r1, r5 ; nop",
     "nop ; nop",
-    "or tmut, rf5, rf5 ; nop",
     "or tmus, rf6, rf6 ; nop",
     "nop ; nop ; ldvary.r0 ; wrtmuc",
     "nop ; fmul r1, r0, rf0 ; wrtmuc",
     "fadd rf17, r1, r5 ; nop ; ldvary.r0",
     "nop ; fmul r1, r0, rf0",
-    "fadd rf16, r1, r5 ; nop",
+    "fadd tmut, r1, r5 ; nop",
     "nop ; nop",
-    "or tmut, rf16, rf16 ; nop ; thrsw",
+    "nop ; nop ; thrsw",
     "nop ; nop ; thrsw",
     "or tmus, rf17, rf17 ; nop",
     "nop ; nop ; ldtmu.rf4",
     "nop ; nop ; ldtmu.rf3",
     "nop ; nop ; ldtmu.rf19",
-    "nop ; nop ; ldtmu.rf18",
-    "sub rf7, rf7, rf7 ; nop",
-    "sub rf8, rf8, rf8 ; nop",
-    "sub rf9, rf9, rf9 ; nop",
-    "sub rf10, rf10, rf10 ; nop",
-    "fadd rf7, rf7, rf4.l ; nop",
-    "fadd rf8, rf8, rf4.h ; nop",
-    "fadd rf9, rf9, rf3.l ; nop",
-    "fadd rf10, rf10, rf3.h ; nop",
-    "sub rf20, rf20, rf20 ; nop",
-    "sub rf21, rf21, rf21 ; nop",
-    "sub rf22, rf22, rf22 ; nop",
-    "sub rf23, rf23, rf23 ; nop",
-    "fadd rf20, rf20, rf19.l ; nop",
-    "fadd rf21, rf21, rf19.h ; nop",
-    "fadd rf22, rf22, rf18.l ; nop",
-    "fadd rf23, rf23, rf18.h ; nop",
-    "fsub r0, rf20, rf7 ; nop",  // r0 = unit1_blue - unit0_blue
-    "nop ; fmul r0, r0, rf23",    // r0 *= unit1_alpha
+    "nop ; fmov rf7, rf4.l ; ldtmu.rf18",
+    "nop ; fmov rf8, rf4.h",
+    "nop ; fmov rf9, rf3.l",
+    "fsub r0, rf19.l, rf7 ; nop",  // r0 = unit1_blue - unit0_blue
+    "nop ; fmul r0, r0, rf18.h",    // r0 *= unit1_alpha
     "fadd rf7, rf7, r0 ; nop",    // rf7 = result_blue
-    "fsub r0, rf21, rf8 ; nop",
-    "nop ; fmul r0, r0, rf23",
+    "fsub r0, rf19.h, rf8 ; nop",
+    "nop ; fmul r0, r0, rf18.h",
     "fadd rf8, rf8, r0 ; nop",
-    "fsub r0, rf22, rf9 ; nop",
-    "nop ; fmul r0, r0, rf23",
+    "fsub r0, rf18.l, rf9 ; nop",
+    "nop ; fmul r0, r0, rf18.h",
     "fadd rf9, rf9, r0 ; nop ; ldunifrf.rf11",
     /* Unified fog factor: all three GL modes from uniforms.
      *     f = M*(A + B*c) + (1-M) * 2^(C*c + D*c*c),   c = rf0 = eye distance
@@ -6098,12 +6703,10 @@ static const char* g_fragment_shader_multitexture_decal_fog_assembly[] = {
     "nop ; nop",                            // SFU latency
     "nop ; nop ; ldunifrf.rf12",             // M
     "nop ; fmul rf11, rf11, rf12",
-    "or rf13, 0x3f800000, 0x3f800000 ; nop",
-    "fsub rf13, rf13, rf12 ; nop",             // 1-M
+    "fsub rf13, 0x3f800000, rf12 ; nop",             // 1-M
     "nop ; fmul rf13, rf13, r4",
     "fadd rf11, rf11, rf13 ; nop",             // fog factor
-    "sub rf12, rf12, rf12 ; nop",
-    "fmax rf11, rf11, rf12 ; nop",
+    "fmax rf11, rf11, 0 ; nop",
     "or rf12, 0x3f800000, 0x3f800000 ; nop",
     "fmin rf11, rf11, rf12 ; nop ; ldunifrf.rf12",             // clamped to [0,1]
     "fsub rf7, rf7, rf12 ; nop",
@@ -6116,7 +6719,7 @@ static const char* g_fragment_shader_multitexture_decal_fog_assembly[] = {
     "nop ; fmul rf9, rf9, rf11",
     "fadd rf9, rf9, rf12 ; nop",
     "vfpack tlb, rf7, rf8  ; nop ; thrsw",
-    "vfpack tlb, rf9, rf10 ; nop",
+    "vfpack tlb, rf9, rf3.h ; nop",
     "nop                   ; nop",
 };
 /*
@@ -6135,39 +6738,28 @@ static const char* g_fragment_shader_multitexture_replace_fog_assembly[] = {
     "nop ; fmul r1, r0, rf0 ; wrtmuc",
     "fadd rf6, r1, r5 ; nop ; ldvary.r0",
     "nop ; fmul r1, r0, rf0",
-    "fadd rf5, r1, r5 ; nop",
+    "fadd tmut, r1, r5 ; nop",
     "nop ; nop",
-    "or tmut, rf5, rf5 ; nop",
     "or tmus, rf6, rf6 ; nop",
     "nop ; nop ; ldvary.r0 ; wrtmuc",
     "nop ; fmul r1, r0, rf0 ; wrtmuc",
     "fadd rf17, r1, r5 ; nop ; ldvary.r0",
     "nop ; fmul r1, r0, rf0",
-    "fadd rf16, r1, r5 ; nop",
+    "fadd tmut, r1, r5 ; nop",
     "nop ; nop",
-    "or tmut, rf16, rf16 ; nop ; thrsw",
+    "nop ; nop ; thrsw",
     "nop ; nop ; thrsw",
     "or tmus, rf17, rf17 ; nop",
     "nop ; nop ; ldtmu.rf4",
     "nop ; nop ; ldtmu.rf3",
     "nop ; nop ; ldtmu.rf19",
-    "nop ; nop ; ldtmu.rf18",
-    "sub rf7, rf7, rf7 ; nop",
-    "sub rf8, rf8, rf8 ; nop",
-    "sub rf9, rf9, rf9 ; nop",
-    "sub rf10, rf10, rf10 ; nop",
-    "fadd rf7, rf7, rf4.l ; nop",
-    "fadd rf8, rf8, rf4.h ; nop",
-    "fadd rf9, rf9, rf3.l ; nop",
-    "fadd rf10, rf10, rf3.h ; nop",
-    "sub rf20, rf20, rf20 ; nop",
-    "sub rf21, rf21, rf21 ; nop",
-    "sub rf22, rf22, rf22 ; nop",
-    "sub rf23, rf23, rf23 ; nop",
-    "fadd rf20, rf20, rf19.l ; nop",
-    "fadd rf21, rf21, rf19.h ; nop",
-    "fadd rf22, rf22, rf18.l ; nop",
-    "fadd rf23, rf23, rf18.h ; nop",
+    "nop ; fmov rf7, rf4.l ; ldtmu.rf18",
+    "nop ; fmov rf8, rf4.h",
+    "nop ; fmov rf9, rf3.l",
+    "nop ; fmov rf20, rf19.l",
+    "nop ; fmov rf21, rf19.h",
+    "nop ; fmov rf22, rf18.l",
+    "nop ; fmov rf23, rf18.h",
     "or rf7, rf20, rf20 ; nop",
     "or rf8, rf21, rf21 ; nop",
     "or rf9, rf22, rf22 ; nop",
@@ -6193,12 +6785,10 @@ static const char* g_fragment_shader_multitexture_replace_fog_assembly[] = {
     "nop ; nop",                            // SFU latency
     "nop ; nop ; ldunifrf.rf12",             // M
     "nop ; fmul rf11, rf11, rf12",
-    "or rf13, 0x3f800000, 0x3f800000 ; nop",
-    "fsub rf13, rf13, rf12 ; nop",             // 1-M
+    "fsub rf13, 0x3f800000, rf12 ; nop",             // 1-M
     "nop ; fmul rf13, rf13, r4",
     "fadd rf11, rf11, rf13 ; nop",             // fog factor
-    "sub rf12, rf12, rf12 ; nop",
-    "fmax rf11, rf11, rf12 ; nop",
+    "fmax rf11, rf11, 0 ; nop",
     "or rf12, 0x3f800000, 0x3f800000 ; nop",
     "fmin rf11, rf11, rf12 ; nop ; ldunifrf.rf12",             // clamped to [0,1]
     "fsub rf7, rf7, rf12 ; nop",
@@ -6211,7 +6801,7 @@ static const char* g_fragment_shader_multitexture_replace_fog_assembly[] = {
     "nop ; fmul rf9, rf9, rf11",
     "fadd rf9, rf9, rf12 ; nop",
     "vfpack tlb, rf7, rf8  ; nop ; thrsw",
-    "vfpack tlb, rf9, rf10 ; nop",
+    "vfpack tlb, rf9, rf3.h ; nop",
     "nop                   ; nop",
 };
 
@@ -6327,8 +6917,7 @@ static const char* g_vertex_shader_lit_assembly[] =
     "nop ; fmul r0, r0, rf16", // scale_p_y, not the shared scale_p
     "nop ; fmul rf9, r0, 0x43000000",
     "ftoin rf8, rf8 ; nop",
-    "ftoin rf9, rf9 ; nop",
-    "nop ; fmul rf13, rf6, r4",
+    "ftoin rf9, rf9 ; fmul rf13, rf6, r4",
     /* The Z scale and offset come from the uniform stream
      * (v3d_my_uniforms.z_scale / .z_offset, draw.c), APPENDED after the 16
      * matrix values -- so these two reads must stay the LAST ldunif* in this
@@ -6337,8 +6926,7 @@ static const char* g_vertex_shader_lit_assembly[] =
      * Two instructions of slack before first use; the matrix multiply above
      * proves one is enough. */
     "nop ; nop ; ldunifrf.rf23",          // viewport z scale  (context->sz)   // moved off rf0: rf0-rf2 must keep the object position
-    "nop ; nop ; ldunifrf.rf24",          // viewport z offset (context->az)
-    "nop ; fmul rf13, rf13, rf23",
+    "nop ; fmul rf13, rf13, rf23 ; ldunifrf.rf24",          // viewport z offset (context->az)
     "fadd rf13, rf13, rf24 ; nop",
 
     "stvpmv 0, rf8 ; nop",
@@ -6431,13 +7019,12 @@ static const char* g_vertex_shader_lit_assembly[] =
     "nop ; nop ; ldunif",
     "fsub rf19, r5, rf4 ; nop ; ldunif",
     "fsub rf20, r5, rf5 ; nop ; ldunif",
-    "fsub rf21, r5, rf6 ; nop",
+    "fsub rf21, r5, rf6 ; fmul r0, rf19, rf19",
 
     /* |L|^2, then r4 = 1/|L|. THE NORMALIZE IS REQUIRED, not an option: the
      * light is positional (w != 0), so GL defines the direction per vertex as
      * normalize(P_light - P_vertex). A constant direction would flatten the
      * specular highlight to one value across a whole surface. */
-    "nop ; fmul r0, rf19, rf19",
     "nop ; fmul r1, rf20, rf20",
     "fadd r0, r0, r1 ; fmul r2, rf21, rf21",
     "fadd r0, r0, r2 ; nop",
@@ -6495,7 +7082,7 @@ static const char* g_vertex_shader_lit_assembly[] =
      * 2^-8 the smallest representable result is 2^-8 raised to the shininess,
      * which is zero in eight bits for any exponent above 3, so nothing visible
      * changes and the NaN cannot arise. */
-    "fmax rf29, r0, 0x3b800000 ; nop",
+    "fmax log, r0, 0x3b800000 ; nop",
 
     /* (N.Hhat) ^ shininess = exp2(shininess * log2(N.Hhat)), for ANY shininess in
      * GL's [0,128] rather than the fixed exponent repeated squaring would give.
@@ -6505,7 +7092,6 @@ static const char* g_vertex_shader_lit_assembly[] =
      * The result STAYS IN r4 and is used from there by the specular multiplies
      * below -- no SFU lookup follows, so nothing disturbs it, and skipping the
      * move back to a register is what pays for the log and exp. */
-    "or log, rf29, rf29 ; nop",
     "nop ; nop",
     "nop ; fmul r0, r4, r5",
     "or exp, r0, r0 ; nop",
@@ -6624,8 +7210,7 @@ static const char* g_vertex_shader_lit_colormaterial_assembly[] = {
     "nop ; fmul r0, r0, rf16", // scale_p_y, not the shared scale_p
     "nop ; fmul rf9, r0, 0x43000000",
     "ftoin rf8, rf8 ; nop",
-    "ftoin rf9, rf9 ; nop",
-    "nop ; fmul rf13, rf6, r4",
+    "ftoin rf9, rf9 ; fmul rf13, rf6, r4",
     /* The Z scale and offset come from the uniform stream
      * (v3d_my_uniforms.z_scale / .z_offset, draw.c), APPENDED after the 16
      * matrix values -- so these two reads must stay the LAST ldunif* in this
@@ -6634,8 +7219,7 @@ static const char* g_vertex_shader_lit_colormaterial_assembly[] = {
      * Two instructions of slack before first use; the matrix multiply above
      * proves one is enough. */
     "nop ; nop ; ldunifrf.rf23",          // viewport z scale  (context->sz)   // moved off rf0: rf0-rf2 must keep the object position
-    "nop ; nop ; ldunifrf.rf24",          // viewport z offset (context->az)
-    "nop ; fmul rf13, rf13, rf23",
+    "nop ; fmul rf13, rf13, rf23 ; ldunifrf.rf24",          // viewport z offset (context->az)
     "fadd rf13, rf13, rf24 ; nop",
 
     "stvpmv 0, rf8 ; nop",
@@ -6728,13 +7312,12 @@ static const char* g_vertex_shader_lit_colormaterial_assembly[] = {
     "nop ; nop ; ldunif",
     "fsub rf19, r5, rf4 ; nop ; ldunif",
     "fsub rf20, r5, rf5 ; nop ; ldunif",
-    "fsub rf21, r5, rf6 ; nop",
+    "fsub rf21, r5, rf6 ; fmul r0, rf19, rf19",
 
     /* |L|^2, then r4 = 1/|L|. THE NORMALIZE IS REQUIRED, not an option: the
      * light is positional (w != 0), so GL defines the direction per vertex as
      * normalize(P_light - P_vertex). A constant direction would flatten the
      * specular highlight to one value across a whole surface. */
-    "nop ; fmul r0, rf19, rf19",
     "nop ; fmul r1, rf20, rf20",
     "fadd r0, r0, r1 ; fmul r2, rf21, rf21",
     "fadd r0, r0, r2 ; nop",
@@ -6792,7 +7375,7 @@ static const char* g_vertex_shader_lit_colormaterial_assembly[] = {
      * 2^-8 the smallest representable result is 2^-8 raised to the shininess,
      * which is zero in eight bits for any exponent above 3, so nothing visible
      * changes and the NaN cannot arise. */
-    "fmax rf29, r0, 0x3b800000 ; nop",
+    "fmax log, r0, 0x3b800000 ; nop",
 
     /* (N.Hhat) ^ shininess = exp2(shininess * log2(N.Hhat)), for ANY shininess in
      * GL's [0,128] rather than the fixed exponent repeated squaring would give.
@@ -6802,7 +7385,6 @@ static const char* g_vertex_shader_lit_colormaterial_assembly[] = {
      * The result STAYS IN r4 and is used from there by the specular multiplies
      * below -- no SFU lookup follows, so nothing disturbs it, and skipping the
      * move back to a register is what pays for the log and exp. */
-    "or log, rf29, rf29 ; nop",
     "nop ; nop",
     "nop ; fmul r0, r4, r5",
     "or exp, r0, r0 ; nop",
@@ -6947,8 +7529,7 @@ static const char* g_vertex_shader_lit_textured_assembly[] =
     "nop ; fmul r0, r0, rf18", // scale_p_y, not the shared scale_p
     "nop ; fmul rf9, r0, 0x43000000",
     "ftoin rf8, rf8 ; nop",
-    "ftoin rf9, rf9 ; nop",
-    "nop ; fmul rf13, rf6, r4",
+    "ftoin rf9, rf9 ; fmul rf13, rf6, r4",
     /* The Z scale and offset come from the uniform stream
      * (v3d_my_uniforms.z_scale / .z_offset, draw.c), APPENDED after the 16
      * matrix values -- so these two reads must stay the LAST ldunif* in this
@@ -6957,8 +7538,7 @@ static const char* g_vertex_shader_lit_textured_assembly[] =
      * Two instructions of slack before first use; the matrix multiply above
      * proves one is enough. */
     "nop ; nop ; ldunifrf.rf19",          // viewport z scale  (context->sz)   // moved off rf0: rf0-rf2 must keep the object position
-    "nop ; nop ; ldunifrf.rf20",          // viewport z offset (context->az)
-    "nop ; fmul rf13, rf13, rf19",
+    "nop ; fmul rf13, rf13, rf19 ; ldunifrf.rf20",          // viewport z offset (context->az)
     "fadd rf13, rf13, rf20 ; nop",
 
     "stvpmv 0, rf8 ; nop",
@@ -7051,13 +7631,12 @@ static const char* g_vertex_shader_lit_textured_assembly[] =
     "nop ; nop ; ldunif",
     "fsub rf23, r5, rf4 ; nop ; ldunif",
     "fsub rf24, r5, rf5 ; nop ; ldunif",
-    "fsub rf25, r5, rf6 ; nop",
+    "fsub rf25, r5, rf6 ; fmul r0, rf23, rf23",
 
     /* |L|^2, then r4 = 1/|L|. THE NORMALIZE IS REQUIRED, not an option: the
      * light is positional (w != 0), so GL defines the direction per vertex as
      * normalize(P_light - P_vertex). A constant direction would flatten the
      * specular highlight to one value across a whole surface. */
-    "nop ; fmul r0, rf23, rf23",
     "nop ; fmul r1, rf24, rf24",
     "fadd r0, r0, r1 ; fmul r2, rf25, rf25",
     "fadd r0, r0, r2 ; nop",
@@ -7253,8 +7832,7 @@ static const char* g_vertex_shader_lit_textured_colormaterial_assembly[] = {
     "nop ; fmul r0, r0, rf18", // scale_p_y, not the shared scale_p
     "nop ; fmul rf9, r0, 0x43000000",
     "ftoin rf8, rf8 ; nop",
-    "ftoin rf9, rf9 ; nop",
-    "nop ; fmul rf13, rf6, r4",
+    "ftoin rf9, rf9 ; fmul rf13, rf6, r4",
     /* The Z scale and offset come from the uniform stream
      * (v3d_my_uniforms.z_scale / .z_offset, draw.c), APPENDED after the 16
      * matrix values -- so these two reads must stay the LAST ldunif* in this
@@ -7263,8 +7841,7 @@ static const char* g_vertex_shader_lit_textured_colormaterial_assembly[] = {
      * Two instructions of slack before first use; the matrix multiply above
      * proves one is enough. */
     "nop ; nop ; ldunifrf.rf19",          // viewport z scale  (context->sz)   // moved off rf0: rf0-rf2 must keep the object position
-    "nop ; nop ; ldunifrf.rf20",          // viewport z offset (context->az)
-    "nop ; fmul rf13, rf13, rf19",
+    "nop ; fmul rf13, rf13, rf19 ; ldunifrf.rf20",          // viewport z offset (context->az)
     "fadd rf13, rf13, rf20 ; nop",
 
     "stvpmv 0, rf8 ; nop",
@@ -7357,13 +7934,12 @@ static const char* g_vertex_shader_lit_textured_colormaterial_assembly[] = {
     "nop ; nop ; ldunif",
     "fsub rf23, r5, rf4 ; nop ; ldunif",
     "fsub rf24, r5, rf5 ; nop ; ldunif",
-    "fsub rf25, r5, rf6 ; nop",
+    "fsub rf25, r5, rf6 ; fmul r0, rf23, rf23",
 
     /* |L|^2, then r4 = 1/|L|. THE NORMALIZE IS REQUIRED, not an option: the
      * light is positional (w != 0), so GL defines the direction per vertex as
      * normalize(P_light - P_vertex). A constant direction would flatten the
      * specular highlight to one value across a whole surface. */
-    "nop ; fmul r0, rf23, rf23",
     "nop ; fmul r1, rf24, rf24",
     "fadd r0, r0, r1 ; fmul r2, rf25, rf25",
     "fadd r0, r0, r2 ; nop",
@@ -7608,8 +8184,7 @@ static const char* g_vertex_shader_lit_multitexture_assembly[] = {
     "nop ; fmul r0, r0, rf18", // scale_p_y, not the shared scale_p
     "nop ; fmul rf9, r0, 0x43000000",
     "ftoin rf8, rf8 ; nop",
-    "ftoin rf9, rf9 ; nop",
-    "nop ; fmul rf13, rf6, r4",
+    "ftoin rf9, rf9 ; fmul rf13, rf6, r4",
     /* The Z scale and offset come from the uniform stream
      * (v3d_my_uniforms.z_scale / .z_offset, draw.c), APPENDED after the 16
      * matrix values -- so these two reads must stay the LAST ldunif* in this
@@ -7618,8 +8193,7 @@ static const char* g_vertex_shader_lit_multitexture_assembly[] = {
      * Two instructions of slack before first use; the matrix multiply above
      * proves one is enough. */
     "nop ; nop ; ldunifrf.rf19",          // viewport z scale  (context->sz)   // moved off rf0: rf0-rf2 must keep the object position
-    "nop ; nop ; ldunifrf.rf20",          // viewport z offset (context->az)
-    "nop ; fmul rf13, rf13, rf19",
+    "nop ; fmul rf13, rf13, rf19 ; ldunifrf.rf20",          // viewport z offset (context->az)
     "fadd rf13, rf13, rf20 ; nop",
 
     "stvpmv 0, rf8 ; nop",
@@ -7712,13 +8286,12 @@ static const char* g_vertex_shader_lit_multitexture_assembly[] = {
     "nop ; nop ; ldunif",
     "fsub rf23, r5, rf4 ; nop ; ldunif",
     "fsub rf24, r5, rf5 ; nop ; ldunif",
-    "fsub rf25, r5, rf6 ; nop",
+    "fsub rf25, r5, rf6 ; fmul r0, rf23, rf23",
 
     /* |L|^2, then r4 = 1/|L|. THE NORMALIZE IS REQUIRED, not an option: the
      * light is positional (w != 0), so GL defines the direction per vertex as
      * normalize(P_light - P_vertex). A constant direction would flatten the
      * specular highlight to one value across a whole surface. */
-    "nop ; fmul r0, rf23, rf23",
     "nop ; fmul r1, rf24, rf24",
     "fadd r0, r0, r1 ; fmul r2, rf25, rf25",
     "fadd r0, r0, r2 ; nop",
@@ -7923,8 +8496,7 @@ static const char* g_vertex_shader_lit_multitexture_colormaterial_assembly[] = {
     "nop ; fmul r0, r0, rf18", // scale_p_y, not the shared scale_p
     "nop ; fmul rf9, r0, 0x43000000",
     "ftoin rf8, rf8 ; nop",
-    "ftoin rf9, rf9 ; nop",
-    "nop ; fmul rf13, rf6, r4",
+    "ftoin rf9, rf9 ; fmul rf13, rf6, r4",
     /* The Z scale and offset come from the uniform stream
      * (v3d_my_uniforms.z_scale / .z_offset, draw.c), APPENDED after the 16
      * matrix values -- so these two reads must stay the LAST ldunif* in this
@@ -7933,8 +8505,7 @@ static const char* g_vertex_shader_lit_multitexture_colormaterial_assembly[] = {
      * Two instructions of slack before first use; the matrix multiply above
      * proves one is enough. */
     "nop ; nop ; ldunifrf.rf19",          // viewport z scale  (context->sz)   // moved off rf0: rf0-rf2 must keep the object position
-    "nop ; nop ; ldunifrf.rf20",          // viewport z offset (context->az)
-    "nop ; fmul rf13, rf13, rf19",
+    "nop ; fmul rf13, rf13, rf19 ; ldunifrf.rf20",          // viewport z offset (context->az)
     "fadd rf13, rf13, rf20 ; nop",
 
     "stvpmv 0, rf8 ; nop",
@@ -8027,13 +8598,12 @@ static const char* g_vertex_shader_lit_multitexture_colormaterial_assembly[] = {
     "nop ; nop ; ldunif",
     "fsub rf23, r5, rf4 ; nop ; ldunif",
     "fsub rf24, r5, rf5 ; nop ; ldunif",
-    "fsub rf25, r5, rf6 ; nop",
+    "fsub rf25, r5, rf6 ; fmul r0, rf23, rf23",
 
     /* |L|^2, then r4 = 1/|L|. THE NORMALIZE IS REQUIRED, not an option: the
      * light is positional (w != 0), so GL defines the direction per vertex as
      * normalize(P_light - P_vertex). A constant direction would flatten the
      * specular highlight to one value across a whole surface. */
-    "nop ; fmul r0, rf23, rf23",
     "nop ; fmul r1, rf24, rf24",
     "fadd r0, r0, r1 ; fmul r2, rf25, rf25",
     "fadd r0, r0, r2 ; nop",
@@ -8268,8 +8838,7 @@ static const char* g_vertex_shader_lit_realw_assembly[] = {
     "nop ; fmul r0, r0, rf18", // scale_p_y, not the shared scale_p
     "nop ; fmul rf9, r0, 0x43000000",
     "ftoin rf8, rf8 ; nop",
-    "ftoin rf9, rf9 ; nop",
-    "nop ; fmul rf13, rf6, r4",
+    "ftoin rf9, rf9 ; fmul rf13, rf6, r4",
     /* The Z scale and offset come from the uniform stream
      * (v3d_my_uniforms.z_scale / .z_offset, draw.c), APPENDED after the 16
      * matrix values -- so these two reads must stay the LAST ldunif* in this
@@ -8278,8 +8847,7 @@ static const char* g_vertex_shader_lit_realw_assembly[] = {
      * Two instructions of slack before first use; the matrix multiply above
      * proves one is enough. */
     "nop ; nop ; ldunifrf.rf19",          // viewport z scale  (context->sz)   // moved off rf0: rf0-rf2 must keep the object position
-    "nop ; nop ; ldunifrf.rf20",          // viewport z offset (context->az)
-    "nop ; fmul rf13, rf13, rf19",
+    "nop ; fmul rf13, rf13, rf19 ; ldunifrf.rf20",          // viewport z offset (context->az)
     "fadd rf13, rf13, rf20 ; nop",
 
     "stvpmv 0, rf8 ; nop",
@@ -8372,13 +8940,12 @@ static const char* g_vertex_shader_lit_realw_assembly[] = {
     "nop ; nop ; ldunif",
     "fsub rf23, r5, rf4 ; nop ; ldunif",
     "fsub rf24, r5, rf5 ; nop ; ldunif",
-    "fsub rf25, r5, rf6 ; nop",
+    "fsub rf25, r5, rf6 ; fmul r0, rf23, rf23",
 
     /* |L|^2, then r4 = 1/|L|. THE NORMALIZE IS REQUIRED, not an option: the
      * light is positional (w != 0), so GL defines the direction per vertex as
      * normalize(P_light - P_vertex). A constant direction would flatten the
      * specular highlight to one value across a whole surface. */
-    "nop ; fmul r0, rf23, rf23",
     "nop ; fmul r1, rf24, rf24",
     "fadd r0, r0, r1 ; fmul r2, rf25, rf25",
     "fadd r0, r0, r2 ; nop",
@@ -8574,8 +9141,7 @@ static const char* g_vertex_shader_lit_realw_colormaterial_assembly[] = {
     "nop ; fmul r0, r0, rf18", // scale_p_y, not the shared scale_p
     "nop ; fmul rf9, r0, 0x43000000",
     "ftoin rf8, rf8 ; nop",
-    "ftoin rf9, rf9 ; nop",
-    "nop ; fmul rf13, rf6, r4",
+    "ftoin rf9, rf9 ; fmul rf13, rf6, r4",
     /* The Z scale and offset come from the uniform stream
      * (v3d_my_uniforms.z_scale / .z_offset, draw.c), APPENDED after the 16
      * matrix values -- so these two reads must stay the LAST ldunif* in this
@@ -8584,8 +9150,7 @@ static const char* g_vertex_shader_lit_realw_colormaterial_assembly[] = {
      * Two instructions of slack before first use; the matrix multiply above
      * proves one is enough. */
     "nop ; nop ; ldunifrf.rf19",          // viewport z scale  (context->sz)   // moved off rf0: rf0-rf2 must keep the object position
-    "nop ; nop ; ldunifrf.rf20",          // viewport z offset (context->az)
-    "nop ; fmul rf13, rf13, rf19",
+    "nop ; fmul rf13, rf13, rf19 ; ldunifrf.rf20",          // viewport z offset (context->az)
     "fadd rf13, rf13, rf20 ; nop",
 
     "stvpmv 0, rf8 ; nop",
@@ -8678,13 +9243,12 @@ static const char* g_vertex_shader_lit_realw_colormaterial_assembly[] = {
     "nop ; nop ; ldunif",
     "fsub rf23, r5, rf4 ; nop ; ldunif",
     "fsub rf24, r5, rf5 ; nop ; ldunif",
-    "fsub rf25, r5, rf6 ; nop",
+    "fsub rf25, r5, rf6 ; fmul r0, rf23, rf23",
 
     /* |L|^2, then r4 = 1/|L|. THE NORMALIZE IS REQUIRED, not an option: the
      * light is positional (w != 0), so GL defines the direction per vertex as
      * normalize(P_light - P_vertex). A constant direction would flatten the
      * specular highlight to one value across a whole surface. */
-    "nop ; fmul r0, rf23, rf23",
     "nop ; fmul r1, rf24, rf24",
     "fadd r0, r0, r1 ; fmul r2, rf25, rf25",
     "fadd r0, r0, r2 ; nop",
@@ -9101,8 +9665,7 @@ static const char* g_fragment_shader_untextured_point_smooth_assembly[] = {
     "nop ; fmul rf13, rf13, rf12",           // pixels from this fragment to the rim
     "sub rf12, rf12, rf12 ; nop",            // 0.0
     "fmax rf13, rf13, rf12 ; nop",
-    "or rf14, 0x3f800000, 0x3f800000 ; nop", // 1.0
-    "fmin rf13, rf13, rf14 ; nop",           // rf13 = coverage
+    "fmin rf13, rf13, 0x3f800000 ; nop",           // rf13 = coverage
     "fcmp.pushc -, rf13, rf12 ; nop",        // IFA true means 0 >= coverage
     "setmsf.ifa -, 0 ; nop",                 // not covered: no fragment
     "nop ; fmul rf10, rf10, rf13",           // alpha *= coverage
@@ -9162,8 +9725,7 @@ static const char* g_fragment_shader_untextured_smooth_point_smooth_assembly[] =
     "nop ; fmul rf13, rf13, rf12",           // pixels from this fragment to the rim
     "sub rf12, rf12, rf12 ; nop",            // 0.0
     "fmax rf13, rf13, rf12 ; nop",
-    "or rf14, 0x3f800000, 0x3f800000 ; nop", // 1.0
-    "fmin rf13, rf13, rf14 ; nop",           // rf13 = coverage
+    "fmin rf13, rf13, 0x3f800000 ; nop",           // rf13 = coverage
     "fcmp.pushc -, rf13, rf12 ; nop",        // IFA true means 0 >= coverage
     "setmsf.ifa -, 0 ; nop",                 // not covered: no fragment
     "nop ; fmul rf10, rf10, rf13",           // alpha *= coverage
@@ -9225,8 +9787,7 @@ static const char* g_fragment_shader_textured_point_smooth_assembly[] = {
     "nop ; fmul rf13, rf13, rf12",           // pixels from this fragment to the rim
     "sub rf12, rf12, rf12 ; nop",            // 0.0
     "fmax rf13, rf13, rf12 ; nop",
-    "or rf14, 0x3f800000, 0x3f800000 ; nop", // 1.0
-    "fmin rf13, rf13, rf14 ; nop",           // rf13 = coverage
+    "fmin rf13, rf13, 0x3f800000 ; nop",           // rf13 = coverage
     "fcmp.pushc -, rf13, rf12 ; nop",        // IFA true means 0 >= coverage
     "setmsf.ifa -, 0 ; nop",                 // not covered: no fragment
     "nop ; fmul rf10, rf10, rf13",           // alpha *= coverage
@@ -9293,8 +9854,7 @@ static const char* g_fragment_shader_textured_smooth_point_smooth_assembly[] = {
     "nop ; fmul rf13, rf13, rf12",           // pixels from this fragment to the rim
     "sub rf12, rf12, rf12 ; nop",            // 0.0
     "fmax rf13, rf13, rf12 ; nop",
-    "or rf14, 0x3f800000, 0x3f800000 ; nop", // 1.0
-    "fmin rf13, rf13, rf14 ; nop",           // rf13 = coverage
+    "fmin rf13, rf13, 0x3f800000 ; nop",           // rf13 = coverage
     "fcmp.pushc -, rf13, rf12 ; nop",        // IFA true means 0 >= coverage
     "setmsf.ifa -, 0 ; nop",                 // not covered: no fragment
     "nop ; fmul rf10, rf10, rf13",           // alpha *= coverage
@@ -9306,7 +9866,7 @@ static const char* g_fragment_shader_textured_smooth_point_smooth_assembly[] = {
 };
 
 /*
- * MiniGLV3D orchestrator, replacing the earlier library's v3d_assemble():
+ * MiniGLV3D orchestrator, replacing rpiv3d.library's v3d_assemble():
  * same per-instruction assemble/pack loop then whole-sequence validate,
  * adapted to write into a caller-provided V3DAssembledShader* instead of
  * static file-scope buffers.
@@ -9319,7 +9879,7 @@ static const char* g_fragment_shader_textured_smooth_point_smooth_assembly[] = {
  * plus another ~126 bytes for the
  * per-iteration struct v3d_qpu_assemble_arguments below (static for the
  * same reason). That much stack overflows and corrupts memory, which is
- * why the earlier library's own v3d_assemble() used static file-scope buffers
+ * why rpiv3d.library's own v3d_assemble() used static file-scope buffers
  * too.
  *
  * Making them static is safe here because this is purely internal scratch
@@ -9477,7 +10037,7 @@ static int v3d_assemble_one_shader(struct v3d_device_info* devinfo, const char* 
 /*
  * The same thing for a shader the driver does not carry. shader_assembler_test
  * assembles the textured fragment shader this way: its machine code is the only
- * checked-in ground truth we have (straight from the earlier library), but no
+ * checked-in ground truth we have (straight from rpiv3d.library), but no
  * selector reaches it, so it lives with the test instead of in the driver.
  */
 #ifdef MGLV3D_ASSEMBLE_REPORT
@@ -9507,6 +10067,16 @@ int v3d_assemble_builtin_shaders(V3DDevice* device)
     if (!v3d_assemble_one_shader(&device->deviceInfo, "coordinate",
                                   g_coordinate_shader_assembly, V3D_ARRAY_SIZE(g_coordinate_shader_assembly),
                                   &v3d_shader_variants[V3D_SHADER_VARIANT_COORDINATE_TEXTURED]))
+        return FALSE;
+
+    if (!v3d_assemble_one_shader(&device->deviceInfo, "vertex_beswap",
+                                  g_vertex_shader_beswap_assembly, V3D_ARRAY_SIZE(g_vertex_shader_beswap_assembly),
+                                  &v3d_shader_variants[V3D_SHADER_VARIANT_VERTEX_BESWAP]))
+        return FALSE;
+
+    if (!v3d_assemble_one_shader(&device->deviceInfo, "coordinate_beswap",
+                                  g_coordinate_shader_beswap_assembly, V3D_ARRAY_SIZE(g_coordinate_shader_beswap_assembly),
+                                  &v3d_shader_variants[V3D_SHADER_VARIANT_COORDINATE_BESWAP]))
         return FALSE;
 
     if (!v3d_assemble_one_shader(&device->deviceInfo, "fragment_untextured",
