@@ -487,7 +487,12 @@ DrawLockedRuns(GLcontext context, int n, GLenum type, const GLvoid *indices,
 	 * span < n. The second test bounds the run count: runs tile the span for
 	 * coherent indices, so this keeps them to about eight, and catches
 	 * indices that alternate between distant clusters -- a small span there
-	 * still produces long runs. Both come from a scan already done. */
+	 * still produces long runs. Both come from a scan already done. Indices
+	 * that jump between distant clusters inside that bound can still make
+	 * one run per triangle, each gathering its own span: slow, but drawn. A
+	 * stricter price measured worse on real programs (Quake III's wide locks
+	 * run faster as runs than unlocked, even gathering more than one vertex
+	 * per index), so it is not applied. */
 	if (span >= n || span > 8 * chunk_cap)
 	{
 #ifdef MGLV3D_CHUNK_STATS
@@ -496,6 +501,12 @@ DrawLockedRuns(GLcontext context, int n, GLenum type, const GLvoid *indices,
 		return 0;
 	}
 
+	/* FROM THE FIRST TRIANGLE: the validation scan above ran `i` to n, and
+	 * starting the runs there drew nothing at all and still reported the draw
+	 * done -- every locked glDrawElements whose index span exceeds one gather
+	 * (a lock of more than 1024 vertices, RadeonGL's Landscape terrain)
+	 * vanished. */
+	i = 0;
 	while (i < n)
 	{
 		int lo, hi, j, span, k;
@@ -566,7 +577,8 @@ DrawLockedRuns(GLcontext context, int n, GLenum type, const GLvoid *indices,
 /*
  * GL_TRIANGLES inside a lock, see g_mglv3d_lock_epoch above. Returns 0, having
  * drawn nothing, when the draw does not fit: an index outside the locked
- * range, a locked range larger than the vertex buffer or 16-bit indices, or a
+ * range, a locked range larger than 16-bit indices, a gathered one larger
+ * than the vertex buffer whose index span is too wide for runs (DrawLockedRuns), or a
  * 4-component position (a real w takes the gather path's real-w shaders).
  */
 static int DrawLockedTriangles(GLcontext context, int count, GLenum type, const GLvoid *indices, int chunk_cap)
