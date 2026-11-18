@@ -79,9 +79,10 @@
  * alpha channel for additive-blend emulation" helper) is not ported: RGBA8
  * always has an alpha channel, so there is nothing to convert to.
  *
- * `tex_Alloc`/`tex_Free`/`tex_Statistic`/`MGLTexMemStat` are the original's
- * small CPU allocator with byte accounting, unchanged; this file uses it for
- * the RGBA8 conversion scratch buffer.
+ * `tex_Alloc`/`tex_Free`/`tex_Statistic` are the original's small CPU
+ * allocator with byte accounting, unchanged; this file uses it for the RGBA8
+ * conversion scratch buffer. `MGLTexMemStat` adds the textures' own blocks to
+ * its count (see there).
  */
 
 #include "sysinc.h"
@@ -110,6 +111,7 @@ extern int  g_mglv3d_texture_park_overflows;              /* backend/hw/v3d_text
 
 static ULONG Allocated_Size = 0;
 static ULONG Peak_Size      = 0;
+static ULONG s_tex_peak_seen = 0;    /* mglTexMemStat's peak, see there */
 
 /*
  * The NULL check is load-bearing, not defensive tidiness. Without it this
@@ -158,14 +160,41 @@ void tex_Statistic(void)
  * with this one's peak. */
 void tex_ResetStats(void)
 {
-	Allocated_Size = 0;
-	Peak_Size      = 0;
+	Allocated_Size  = 0;
+	Peak_Size       = 0;
+	s_tex_peak_seen = 0;
 }
 
+/*
+ * mglTexMemStat: the memory textures take. The GPU-side blocks (texture_mem,
+ * one per resident texture, mip chain included) are what an application means
+ * by texture memory; the converter's CPU scratch (Allocated_Size above) is
+ * short-lived and only ever adds to them. Counting the scratch alone answered
+ * 0 with every texture loaded, which made the call useless to a game sizing its
+ * texture set. The blocks are summed at the call -- a stats query, never in a
+ * frame -- so no allocation path has to keep a second counter in step. The
+ * peak is the highest such answer, and the scratch peak where that is higher.
+ */
 void MGLTexMemStat(GLcontext context, GLint *Current, GLint *Peak)
 {
-	if (Current) *Current = (GLint)Allocated_Size;
-	if (Peak)    *Peak    = (GLint)Peak_Size;
+	ULONG sum = Allocated_Size;
+	int   i;
+
+	if (context && context->textureObjects)
+	{
+		for (i = 0; i < context->textureObjectCount; i++)
+		{
+			if (context->textureObjects[i])
+				sum += (ULONG)context->textureObjects[i]->texture_mem.size;
+		}
+	}
+	if (sum > s_tex_peak_seen)
+		s_tex_peak_seen = sum;
+	if (Peak_Size > s_tex_peak_seen)
+		s_tex_peak_seen = Peak_Size;
+
+	if (Current) *Current = (GLint)sum;
+	if (Peak)    *Peak    = (GLint)s_tex_peak_seen;
 }
 
 /* glIsTexture (GLIsTexture, after the range test below).
