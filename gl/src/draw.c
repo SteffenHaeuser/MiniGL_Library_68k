@@ -2480,7 +2480,7 @@ static __attribute__((noinline)) void d_ClipRectCompute(GLcontext context, UWORD
 }
 
 
-static void gl_EmitPrimitiveV3DEx(GLcontext context, int* indices, int count, UBYTE primType, GLboolean use_clip_space, int chunk_size, const mglv3d_indexed_draw *ix)
+static void gl_EmitPrimitiveV3DExOne(GLcontext context, int* indices, int count, UBYTE primType, GLboolean use_clip_space, int chunk_size, const mglv3d_indexed_draw *ix)
 {
 	V3DContext* backend = &context->backend;
 	UWORD* idxbuf = NULL;
@@ -4448,6 +4448,11 @@ static void gl_EmitPrimitiveV3DEx(GLcontext context, int* indices, int count, UB
 		swap_float32_into(&tail[8],  a(31)); swap_float32_into(&tail[9],  a(32));
 		swap_float32_into(&tail[10], a(33)); swap_float32_into(&tail[11], a(34));
 		#undef a
+		/* The back pass of a two-sided draw: normals flipped (see
+		 * gl_EmitPrimitiveV3DEx). */
+		if (context->LitBackPass)
+			for (k = 0; k < 9; k++)
+				it[k] = -it[k];
 		for (k = 0; k < 9; k++)
 			swap_float32_into(&tail[12 + k], it[k]);
 		swap_float32_into(&tail[21], lx);
@@ -5014,6 +5019,128 @@ static void gl_EmitPrimitiveV3DEx(GLcontext context, int* indices, int count, UB
 			d_VertexArrayPrims(backend, primType, (ULONG)chunk_size, (ULONG)i);
 		}
 	}
+}
+
+/*
+ * GL_LIGHT_MODEL_TWO_SIDE. GL lights a back face with the BACK material and its
+ * normal flipped. The lit vertex shaders cannot tell a back face from a front
+ * one, so a lit two-sided triangle draw goes out twice, partitioned by culling
+ * so that every face is still drawn exactly once:
+ *   1. front faces (cull GL_BACK) with the front material, as before;
+ *   2. back faces (cull GL_FRONT) with the back material swapped in and
+ *      LitBackPass set, which negates the normal matrix in the lit uniform
+ *      tail -- the normals flip in the shader, array draws and direct records
+ *      included.
+ * Culling already on picks the one pass it leaves; GL_FRONT_AND_BACK draws
+ * nothing either way. GL_COLOR_MATERIAL follows its face. Points and lines
+ * have no facing and keep the front material (GL's rule), clip-space draws are
+ * never lit, and an unlit draw loses nothing: the two culled passes together
+ * are the whole draw. The cost is a second emit and two folds, for two-sided
+ * draws only -- every game without GL_LIGHT_MODEL_TWO_SIDE takes the first
+ * test out, and a draw the emitter renders unlit anyway is not split. Order:
+ * within this draw, all front faces come before the back faces, or all back
+ * faces first under blending (see the loop), which only overlapping faces of
+ * one draw can show.
+ */
+/* The emitter's own `lit` gate, asked before the split: lighting on, and a
+ * multitextured draw only without fog and with unit 1 in a modulating combine
+ * (gl_EmitPrimitiveV3DExOne renders the others unlit, so two passes would
+ * draw the same picture twice). The same texture tests as the emitter's
+ * bound_tex/bound_tex2. Clip space is tested by the caller. */
+static GLboolean d_DrawIsLit(GLcontext context)
+{
+	V3DTexture *t0, *t1;
+
+	if (!context->Lighting_State)
+		return GL_FALSE;
+	t0 = (context->Texture2D_State[0] == GL_TRUE)
+	     ? context->textureObjects[context->CurrentBinding] : NULL;
+	t1 = (context->Texture2D_State[1] == GL_TRUE)
+	     ? context->textureObjects[context->VirtualBinding] : NULL;
+	if (t0 == NULL || t0->width == 0 || t1 == NULL || t1->width == 0)
+		return GL_TRUE;
+	return (!context->backend.fog_enable
+	        && context->TexEnv[1] != GL_DECAL && context->TexEnv[1] != GL_REPLACE)
+	       ? GL_TRUE : GL_FALSE;
+}
+
+static void gl_EmitPrimitiveV3DEx(GLcontext context, int* indices, int count, UBYTE primType, GLboolean use_clip_space, int chunk_size, const mglv3d_indexed_draw *ix)
+{
+	extern void light_Fold(GLcontext context);
+	extern int  light_FaceMask(GLenum face);
+	GLboolean cull_on, cm_on;
+	GLenum    cull_face;
+	int       cm_mask, pass;
+
+	if (!(context->LightModelTwoSide && !use_clip_space
+	      && (primType == V3D_PRIM_TRIANGLES || primType == V3D_PRIM_TRIANGLEFAN
+	          || primType == V3D_PRIM_TRIANGLESTRIP)
+	      && d_DrawIsLit(context)))
+	{
+		gl_EmitPrimitiveV3DExOne(context, indices, count, primType, use_clip_space, chunk_size, ix);
+		return;
+	}
+
+	cull_on   = context->CullFace_State;
+	cull_face = context->CurrentCullFace;
+	if (cull_on && cull_face == GL_FRONT_AND_BACK)
+		return;
+	cm_on   = context->ColorMaterial_State;
+	cm_mask = light_FaceMask(context->ColorMaterialFace);
+
+	/* Front faces first, for early depth rejection -- except under blending,
+	 * where the back faces go first: for the translucent closed or folded
+	 * surfaces two-sided lighting is used for, the far side is the back side,
+	 * and drawing it first is what submission order would mostly have given. */
+	for (pass = 0; pass < 2; pass++)
+	{
+		GLboolean back = context->Blend_State ? (pass == 0) : (pass == 1);
+
+		if (!back && (!cull_on || cull_face == GL_BACK))
+		{
+			GLboolean cm_off = (cm_on && !(cm_mask & 1)) ? GL_TRUE : GL_FALSE;
+
+			context->CullFace_State  = GL_TRUE;
+			context->CurrentCullFace = GL_BACK;
+			if (cm_off)
+			{
+				context->ColorMaterial_State = GL_FALSE;
+				context->LightSerial++;
+				light_Fold(context);
+			}
+			gl_EmitPrimitiveV3DExOne(context, indices, count, primType, use_clip_space, chunk_size, ix);
+			if (cm_off)
+			{
+				context->ColorMaterial_State = cm_on;
+				context->LightSerial++;
+				light_Fold(context);
+			}
+		}
+
+		if (back && (!cull_on || cull_face == GL_FRONT))
+		{
+			MGLMaterial front = context->Material;
+
+			context->CullFace_State      = GL_TRUE;
+			context->CurrentCullFace     = GL_FRONT;
+			context->Material            = context->BackMaterial;
+			context->ColorMaterial_State = (cm_on && (cm_mask & 2)) ? GL_TRUE : GL_FALSE;
+			context->LitBackPass         = GL_TRUE;
+			context->LightSerial++;
+			light_Fold(context);
+
+			gl_EmitPrimitiveV3DExOne(context, indices, count, primType, use_clip_space, chunk_size, ix);
+
+			context->LitBackPass         = GL_FALSE;
+			context->Material            = front;
+			context->ColorMaterial_State = cm_on;
+			context->LightSerial++;
+			light_Fold(context);
+		}
+	}
+
+	context->CullFace_State  = cull_on;
+	context->CurrentCullFace = cull_face;
 }
 
 static void gl_EmitPrimitiveV3D(GLcontext context, int* indices, int count, UBYTE primType, GLboolean use_clip_space, int chunk_size)
