@@ -7061,9 +7061,9 @@ static const char* g_vertex_shader_lit_assembly[] =
     "nop ; fmul rf26, rf26, r4",
     "nop ; fmul rf27, rf27, r4",
 
-    /* N . Lhat, clamped at zero. The normal is used UNNORMALISED, which is GL:
-     * with normalisation disabled -- and this GL has no GL_NORMALIZE token at
-     * all -- the transformed normal is fed to the lighting equation as it is. */
+    /* N . Lhat, clamped at zero. N is the eye-space normal, renormalised
+     * after the inverse-transpose multiply above -- always, so GL_NORMALIZE
+     * is in effect whatever glEnable says (context.h, Normalize_State). */
     "nop ; fmul r0, rf7, rf19",
     "nop ; fmul r1, rf8, rf20",
     "fadd r0, r0, r1 ; fmul r2, rf9, rf21",
@@ -7354,9 +7354,9 @@ static const char* g_vertex_shader_lit_colormaterial_assembly[] = {
     "nop ; fmul rf26, rf26, r4",
     "nop ; fmul rf27, rf27, r4",
 
-    /* N . Lhat, clamped at zero. The normal is used UNNORMALISED, which is GL:
-     * with normalisation disabled -- and this GL has no GL_NORMALIZE token at
-     * all -- the transformed normal is fed to the lighting equation as it is. */
+    /* N . Lhat, clamped at zero. N is the eye-space normal, renormalised
+     * after the inverse-transpose multiply above -- always, so GL_NORMALIZE
+     * is in effect whatever glEnable says (context.h, Normalize_State). */
     "nop ; fmul r0, rf7, rf19",
     "nop ; fmul r1, rf8, rf20",
     "fadd r0, r0, r1 ; fmul r2, rf9, rf21",
@@ -7673,9 +7673,9 @@ static const char* g_vertex_shader_lit_textured_assembly[] =
     "nop ; fmul rf27, rf27, r4",
     "nop ; fmul rf28, rf28, r4",
 
-    /* N . Lhat, clamped at zero. The normal is used UNNORMALISED, which is GL:
-     * with normalisation disabled -- and this GL has no GL_NORMALIZE token at
-     * all -- the transformed normal is fed to the lighting equation as it is. */
+    /* N . Lhat, clamped at zero. N is the eye-space normal, renormalised
+     * after the inverse-transpose multiply above -- always, so GL_NORMALIZE
+     * is in effect whatever glEnable says (context.h, Normalize_State). */
     "nop ; fmul r0, rf7, rf23",
     "nop ; fmul r1, rf8, rf24",
     "fadd r0, r0, r1 ; fmul r2, rf9, rf25",
@@ -7976,9 +7976,9 @@ static const char* g_vertex_shader_lit_textured_colormaterial_assembly[] = {
     "nop ; fmul rf27, rf27, r4",
     "nop ; fmul rf28, rf28, r4",
 
-    /* N . Lhat, clamped at zero. The normal is used UNNORMALISED, which is GL:
-     * with normalisation disabled -- and this GL has no GL_NORMALIZE token at
-     * all -- the transformed normal is fed to the lighting equation as it is. */
+    /* N . Lhat, clamped at zero. N is the eye-space normal, renormalised
+     * after the inverse-transpose multiply above -- always, so GL_NORMALIZE
+     * is in effect whatever glEnable says (context.h, Normalize_State). */
     "nop ; fmul r0, rf7, rf23",
     "nop ; fmul r1, rf8, rf24",
     "fadd r0, r0, r1 ; fmul r2, rf9, rf25",
@@ -8328,9 +8328,9 @@ static const char* g_vertex_shader_lit_multitexture_assembly[] = {
     "nop ; fmul rf27, rf27, r4",
     "nop ; fmul rf28, rf28, r4",
 
-    /* N . Lhat, clamped at zero. The normal is used UNNORMALISED, which is GL:
-     * with normalisation disabled -- and this GL has no GL_NORMALIZE token at
-     * all -- the transformed normal is fed to the lighting equation as it is. */
+    /* N . Lhat, clamped at zero. N is the eye-space normal, renormalised
+     * after the inverse-transpose multiply above -- always, so GL_NORMALIZE
+     * is in effect whatever glEnable says (context.h, Normalize_State). */
     "nop ; fmul r0, rf7, rf23",
     "nop ; fmul r1, rf8, rf24",
     "fadd r0, r0, r1 ; fmul r2, rf9, rf25",
@@ -8640,9 +8640,9 @@ static const char* g_vertex_shader_lit_multitexture_colormaterial_assembly[] = {
     "nop ; fmul rf27, rf27, r4",
     "nop ; fmul rf28, rf28, r4",
 
-    /* N . Lhat, clamped at zero. The normal is used UNNORMALISED, which is GL:
-     * with normalisation disabled -- and this GL has no GL_NORMALIZE token at
-     * all -- the transformed normal is fed to the lighting equation as it is. */
+    /* N . Lhat, clamped at zero. N is the eye-space normal, renormalised
+     * after the inverse-transpose multiply above -- always, so GL_NORMALIZE
+     * is in effect whatever glEnable says (context.h, Normalize_State). */
     "nop ; fmul r0, rf7, rf23",
     "nop ; fmul r1, rf8, rf24",
     "fadd r0, r0, r1 ; fmul r2, rf9, rf25",
@@ -8982,9 +8982,9 @@ static const char* g_vertex_shader_lit_realw_assembly[] = {
     "nop ; fmul rf27, rf27, r4",
     "nop ; fmul rf28, rf28, r4",
 
-    /* N . Lhat, clamped at zero. The normal is used UNNORMALISED, which is GL:
-     * with normalisation disabled -- and this GL has no GL_NORMALIZE token at
-     * all -- the transformed normal is fed to the lighting equation as it is. */
+    /* N . Lhat, clamped at zero. N is the eye-space normal, renormalised
+     * after the inverse-transpose multiply above -- always, so GL_NORMALIZE
+     * is in effect whatever glEnable says (context.h, Normalize_State). */
     "nop ; fmul r0, rf7, rf23",
     "nop ; fmul r1, rf8, rf24",
     "fadd r0, r0, r1 ; fmul r2, rf9, rf25",
@@ -9285,9 +9285,9 @@ static const char* g_vertex_shader_lit_realw_colormaterial_assembly[] = {
     "nop ; fmul rf27, rf27, r4",
     "nop ; fmul rf28, rf28, r4",
 
-    /* N . Lhat, clamped at zero. The normal is used UNNORMALISED, which is GL:
-     * with normalisation disabled -- and this GL has no GL_NORMALIZE token at
-     * all -- the transformed normal is fed to the lighting equation as it is. */
+    /* N . Lhat, clamped at zero. N is the eye-space normal, renormalised
+     * after the inverse-transpose multiply above -- always, so GL_NORMALIZE
+     * is in effect whatever glEnable says (context.h, Normalize_State). */
     "nop ; fmul r0, rf7, rf23",
     "nop ; fmul r1, rf8, rf24",
     "fadd r0, r0, r1 ; fmul r2, rf9, rf25",
