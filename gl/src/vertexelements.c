@@ -48,6 +48,8 @@
 
 
 extern void d_DrawTriangles(GLcontext context);
+extern void d_DrawWireframe(GLcontext context, int prim);
+extern int d_WireframeWanted(GLcontext context);
 extern void d_DrawTriangleStrip(GLcontext context);
 extern void d_DrawTriangleFan(GLcontext context);
 extern void d_DrawPoints(GLcontext context);
@@ -859,6 +861,42 @@ void GLDrawElements(GLcontext context, GLenum mode, GLsizei count, GLenum type, 
 	else if (mode == GL_POLYGON)
 	{
 		mode = GL_TRIANGLE_FAN;
+	}
+	else if (mode == GL_QUADS && d_WireframeWanted(context))
+	{
+		/* glPolygonMode GL_LINE / GL_POINT: the quads go to the wireframe
+		 * WHOLE, four vertices each in their own order, as immediate mode's
+		 * d_DrawQuads sends them. Split into triangles first (the branch
+		 * below), d_DrawWireframe saw GL_TRIANGLES and outlined both
+		 * triangles of every quad -- the diagonal included. */
+		int quads = count / 4;
+		int quads_per_chunk = chunk_cap / 4;
+		int q = 0;
+
+		if (quads_per_chunk < 1)
+			return;
+
+		while (q < quads)
+		{
+			int n = quads - q;
+			int i, k, slot = 0;
+
+			if (n > quads_per_chunk)
+				n = quads_per_chunk;
+
+			for (i = 0; i < n; i++)
+				for (k = 0; k < 4; k++)
+				{
+					int e = (q + i) * 4 + k;
+					GatherVertexFromIndex(context, slot++, ReadIndex(type, indices, e),
+					                      fromArrayElement ? e : -1);
+				}
+
+			context->VertexBufferPointer = slot;
+			DRAW_GATHERED(d_DrawWireframe(context, GL_QUADS));
+			q += n;
+		}
+		return;
 	}
 	else if (mode == GL_QUADS)
 	{
