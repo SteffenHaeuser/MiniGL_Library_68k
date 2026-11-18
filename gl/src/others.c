@@ -575,6 +575,8 @@ static int mgl_QueryState(GLcontext context, GLenum pname, GLfloat *v)
 		case GL_SHARED_TEXTURE_PALETTE_EXT:
 			v[0] = (GLfloat)context->SharedTexturePalette_State;
 			return 1;
+		case GL_NORMALIZE:           v[0] = (GLfloat)context->Normalize_State;           return 1;
+		case GL_LINE_SMOOTH:         v[0] = (GLfloat)context->LineSmooth_State;          return 1;
 		case GL_TEXTURE_GEN_S:       v[0] = (GLfloat)context->TextureGenS_State;         return 1;
 		case GL_TEXTURE_GEN_T:       v[0] = (GLfloat)context->TextureGenT_State;         return 1;
 		case GL_TEXTURE_2D:
@@ -1023,6 +1025,8 @@ GLboolean GLIsEnabled(GLcontext context, GLenum cap)
 		case GL_POLYGON_OFFSET_LINE:
 		case GL_POLYGON_OFFSET_POINT:
 		case GL_SHARED_TEXTURE_PALETTE_EXT:
+		case GL_NORMALIZE:
+		case GL_LINE_SMOOTH:
 		case GL_TEXTURE_GEN_S:
 		case GL_TEXTURE_GEN_T:
 		case GL_TEXTURE_2D:
@@ -1064,13 +1068,12 @@ GLboolean GLIsEnabled(GLcontext context, GLenum cap)
 		 * client that asserts on glGetError.
 		 *
 		 * NAMED, from <mgl/gl.h>, so a client can pass one by name too. The
-		 * values are the ones two real GL headers agree on, all 37 of them. */
+		 * values are the ones two real GL headers agree on, all 34 of them. */
 		case GL_STENCIL_TEST:
-		case GL_LINE_SMOOTH:   case GL_LINE_STIPPLE:
+		case GL_LINE_STIPPLE:
 		case GL_POLYGON_SMOOTH: case GL_POLYGON_STIPPLE:
 		case GL_COLOR_LOGIC_OP: case GL_INDEX_LOGIC_OP:
 		case GL_TEXTURE_1D:    case GL_AUTO_NORMAL:
-		case GL_NORMALIZE:
 		/* The vertex cannot carry r or q -- see glTexGeni. */
 		case GL_TEXTURE_GEN_R: case GL_TEXTURE_GEN_Q:
 		/* There is no CPU clipper. */

@@ -5073,6 +5073,16 @@ void MGLSetState(GLcontext context, const GLenum cap, const GLboolean flag)
 		case GL_SHARED_TEXTURE_PALETTE_EXT:
 			context->SharedTexturePalette_State = flag;
 			break;
+		/* Accepted and stored; nothing to drive (see context.h). Games enable
+		 * GL_NORMALIZE for scaled models and GL_LINE_SMOOTH for nicer lines
+		 * as a matter of course; refusing them set GL_INVALID_ENUM, which a
+		 * client that checks glGetError takes as fatal. */
+		case GL_NORMALIZE:
+			context->Normalize_State = flag;
+			break;
+		case GL_LINE_SMOOTH:
+			context->LineSmooth_State = flag;
+			break;
 
 		/* Lighting. The fold has to be redone on BOTH of these, not just on the
 		 * glLight/glMaterial setters, because LitBase sums the ambient of every
