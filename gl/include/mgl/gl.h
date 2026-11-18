@@ -923,12 +923,12 @@ void        GLCallList(GLcontext context, GLuint list);
  * varying. What stays on the CPU is this state, its defaults, and the
  * light x material fold that turns it into the shader's uniform tail.
  *
- * ONE capability is deliberately NOT implemented, and saying so here is
- * cheaper than having it discovered:
- *
- *   - GL_LIGHT_MODEL_TWO_SIDE. The vertex stage has no facing input and there
- *     is no front/back varying select, so a back-facing vertex cannot be given
- *     the back material. Accepted and stored, never acted on.
+ * GL_LIGHT_MODEL_TWO_SIDE IS implemented, by the emitter: the vertex stage has
+ * no facing input and no front/back varying select, so a lit two-sided
+ * triangle draw goes out in two culled passes, front faces with the front
+ * material and back faces with the back material and the normal flipped
+ * (draw.c, gl_EmitPrimitiveV3DEx). Points, lines and draws rendered unlit
+ * take one pass, with the front material.
  *
  * GL_COLOR_MATERIAL IS implemented, and costs a lit draw the colour attribute
  * record that being lit otherwise frees, plus its own vertex shader per lit
