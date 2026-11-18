@@ -857,7 +857,12 @@ const GLubyte * GLGetString(GLcontext context, GLenum name)
 			 * NOTE the MGL_ prefixes on two entries are deliberate and must
 			 * stay: "GL_MGL_ARB_multitexture" CONTAINS "GL_ARB_multitexture"
 			 * as a substring, so strstr-based detection still finds it. */
-			return (const GLubyte*)"GL_MGL_ARB_multitexture GL_EXT_compiled_vertex_array GL_MGL_packed_pixels GL_EXT_color_table GL_EXT_paletted_texture GL_EXT_shared_texture_palette";
+			/* GL_EXT_texture_env_add: GL_ADD is accepted on both units and
+			 * drawn on unit 0 (the plain textured shapes) and unit 1
+			 * (multitexture, with and without fog). Clients look for the
+			 * name before they use GL_ADD at all (Zod drew its hit flash
+			 * plain on PiStorm3D for want of it). */
+			return (const GLubyte*)"GL_MGL_ARB_multitexture GL_EXT_compiled_vertex_array GL_MGL_packed_pixels GL_EXT_color_table GL_EXT_paletted_texture GL_EXT_shared_texture_palette GL_EXT_texture_env_add";
 
 		/*
 		 * GL says an unrecognised name is GL_INVALID_ENUM and the return is 0.

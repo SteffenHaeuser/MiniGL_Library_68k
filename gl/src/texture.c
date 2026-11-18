@@ -1623,6 +1623,10 @@ void GLTexImage2DNoMIP(GLcontext context, GLenum gltarget, GLint level, GLint in
 	 * alike (the last may change internalformat without changing size).
 	 * Must follow v3d_texture_alloc, whose memset clears the field. */
 	tex->no_alpha = (v3d_u8)tex_InternalFormatNoAlpha(internalformat);
+	/* And whether its texels are the white-plus-alpha of GL_ALPHA data --
+	 * see V3DTexture.alpha_only. */
+	tex->alpha_only = (v3d_u8)(srcfmt == V3D_SRCFMT_A8
+	                           || internalformat == GL_ALPHA || internalformat == GL_ALPHA8);
 
 	if (srcfmt == V3D_SRCFMT_RGBA8 && !tex->no_alpha
 	    && tex_UnpackIsTrivial(context, width))
