@@ -10234,6 +10234,127 @@ static int v3d_assemble_into(struct v3d_device_info* devinfo, const char* name,
  * neighbour. Overrunning it fails loudly at init, caught by
  * shader_assembler_test.
  */
+/*
+ * GL_ADD on unit 0 under the alpha test, flat textured. Each compare
+ * function's textured alpha-test shader with its colour modulation -- the five
+ * instructions from the first colour uniform read to the threshold read --
+ * replaced by g_fragment_shader_textured_colormod_envadd_assembly's GL_ADD
+ * combine. The combine reads the same four colour words and then the
+ * threshold, so the uniform stream draw.c writes for the alpha-test family is
+ * unchanged, and the discard block and the pass-through Z write that follow
+ * are the source shader's own. The fmins land after the threshold read, three
+ * instructions before the compare, which reads only rf10 and rf15.
+ */
+static const char* g_envadd_alphatest_combine[] = {
+    "or rf11, 0x3f800000, 0x3f800000 ; nop",
+    "nop ; nop ; ldunifrf.rf5",
+    "fadd rf7, rf5, rf4.l ; nop ; ldunifrf.rf5",
+    "fadd rf8, rf5, rf4.h ; nop ; ldunifrf.rf5",
+    "fadd rf9, rf5, rf3.l ; nop ; ldunifrf.rf24",
+    "nop ; fmul rf10, rf3.h, rf24 ; ldunifrf.rf15",
+    "fmin rf7, rf7, rf11 ; nop",
+    "fmin rf8, rf8, rf11 ; nop",
+    "fmin rf9, rf9, rf11 ; nop",
+};
+
+static int v3d_assemble_one_shader(struct v3d_device_info* devinfo, const char* name,
+                                    const char** assemblyLines, int numAssemblyLines,
+                                    V3DAssembledShader* out);
+
+/* strstr, which the library's runtime (-nostdlib) does not have. */
+static int v3d_line_has(const char* s, const char* sub)
+{
+    const char *p, *q;
+
+    for (; *s; s++)
+    {
+        for (p = s, q = sub; *q && *p == *q; p++, q++)
+            ;
+        if (*q == 0)
+            return 1;
+    }
+    return 0;
+}
+
+static int v3d_assemble_envadd_alphatest(struct v3d_device_info* devinfo, const char* name,
+                                         const char** src, int nsrc, V3DAssembledShader* out)
+{
+    const char* buf[96];
+    int i, j, a = -1, b = -1, n = 0;
+    int nc = (int)V3D_ARRAY_SIZE(g_envadd_alphatest_combine);
+
+    for (i = 0; i < nsrc; i++)
+    {
+        if (a < 0 && v3d_line_has(src[i], "ldunifrf.rf5"))
+            a = i;
+        if (a >= 0 && v3d_line_has(src[i], "ldunifrf.rf15"))
+        {
+            b = i;
+            break;
+        }
+    }
+    if (a < 0 || b < 0 || b - a != 4 || nsrc - 5 + nc > (int)V3D_ARRAY_SIZE(buf))
+    {
+        /* The source shader no longer has the shape this splice keys on (a
+         * later change to the alpha-test family). Its own code goes into the
+         * slot instead: the same uniform stream, so GL_ADD under the alpha
+         * test draws as GL_MODULATE, as it did before these shaders -- where
+         * failing here would fail every shader and drop every draw. */
+        E(("v3d_assemble_envadd_alphatest: %s: splice pattern not found, drawn as GL_MODULATE\n", name));
+        return v3d_assemble_one_shader(devinfo, name, src, nsrc, out);
+    }
+    for (i = 0; i < a; i++)
+        buf[n++] = src[i];
+    for (j = 0; j < nc; j++)
+        buf[n++] = g_envadd_alphatest_combine[j];
+    for (i = b + 1; i < nsrc; i++)
+        buf[n++] = src[i];
+    return v3d_assemble_one_shader(devinfo, name, buf, n, out);
+}
+
+/*
+ * The smooth textured shape: g_fragment_shader_textured_smooth_envadd_assembly
+ * up to its colour writes, then the threshold read and the rest of the smooth
+ * alpha-test shader src from just after its own threshold read -- the discard
+ * block, the pass-through Z write, the colour writes. The smooth GL_ADD shader
+ * reads no uniform, so the stream is the alpha-test family's: the threshold
+ * and the TLB word. rf10 (the alpha) is written four instructions before the
+ * compare; rf15 the instruction before, as in the source shaders.
+ */
+static int v3d_assemble_smooth_envadd_alphatest(struct v3d_device_info* devinfo, const char* name,
+                                                const char** add, int nadd,
+                                                const char** src, int nsrc, V3DAssembledShader* out)
+{
+    const char* buf[96];
+    int i, a = -1, b = -1, n = 0;
+
+    for (i = 0; i < nadd; i++)
+        if (v3d_line_has(add[i], "vfpack tlb"))
+        {
+            a = i;
+            break;
+        }
+    for (i = 0; i < nsrc; i++)
+        if (v3d_line_has(src[i], "ldunifrf.rf15"))
+        {
+            b = i;
+            break;
+        }
+    if (a < 0 || b < 0 || a + 1 + (nsrc - b - 1) > (int)V3D_ARRAY_SIZE(buf))
+    {
+        /* As in v3d_assemble_envadd_alphatest: the plain smooth alpha-test
+         * shader instead (same stream), GL_ADD drawn as GL_MODULATE. */
+        E(("v3d_assemble_smooth_envadd_alphatest: %s: splice pattern not found, drawn as GL_MODULATE\n", name));
+        return v3d_assemble_one_shader(devinfo, name, src, nsrc, out);
+    }
+    for (i = 0; i < a; i++)
+        buf[n++] = add[i];
+    buf[n++] = "nop ; nop ; ldunifrf.rf15";
+    for (i = b + 1; i < nsrc; i++)
+        buf[n++] = src[i];
+    return v3d_assemble_one_shader(devinfo, name, buf, n, out);
+}
+
 static int v3d_assemble_one_shader(struct v3d_device_info* devinfo, const char* name,
                                     const char** assemblyLines, int numAssemblyLines,
                                     V3DAssembledShader* out)
@@ -10510,6 +10631,48 @@ int v3d_assemble_builtin_shaders(V3DDevice* device)
                                   g_fragment_shader_textured_smooth_envdecal_assembly, V3D_ARRAY_SIZE(g_fragment_shader_textured_smooth_envdecal_assembly),
                                   &v3d_shader_variants[V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_SMOOTH_ENVDECAL]))
         return FALSE;
+
+#define ENVADD_AT(src, name, variant) \
+    if (!v3d_assemble_envadd_alphatest(&device->deviceInfo, name, src, V3D_ARRAY_SIZE(src), \
+                                       &v3d_shader_variants[variant])) \
+        return FALSE;
+    ENVADD_AT(g_fragment_shader_textured_alphatest_assembly, "fragment_textured_envadd_alphatest",
+              V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_ENVADD_ALPHATEST)
+    ENVADD_AT(g_fragment_shader_textured_alphatest_greater_assembly, "fragment_textured_envadd_alphatest_greater",
+              V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_ENVADD_ALPHATEST_GREATER)
+    ENVADD_AT(g_fragment_shader_textured_alphatest_less_assembly, "fragment_textured_envadd_alphatest_less",
+              V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_ENVADD_ALPHATEST_LESS)
+    ENVADD_AT(g_fragment_shader_textured_alphatest_equal_assembly, "fragment_textured_envadd_alphatest_equal",
+              V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_ENVADD_ALPHATEST_EQUAL)
+    ENVADD_AT(g_fragment_shader_textured_alphatest_lequal_assembly, "fragment_textured_envadd_alphatest_lequal",
+              V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_ENVADD_ALPHATEST_LEQUAL)
+    ENVADD_AT(g_fragment_shader_textured_alphatest_notequal_assembly, "fragment_textured_envadd_alphatest_notequal",
+              V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_ENVADD_ALPHATEST_NOTEQUAL)
+    ENVADD_AT(g_fragment_shader_textured_alphatest_never_assembly, "fragment_textured_envadd_alphatest_never",
+              V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_ENVADD_ALPHATEST_NEVER)
+#undef ENVADD_AT
+
+#define SENVADD_AT(src, name, variant) \
+    if (!v3d_assemble_smooth_envadd_alphatest(&device->deviceInfo, name, \
+            g_fragment_shader_textured_smooth_envadd_assembly, \
+            V3D_ARRAY_SIZE(g_fragment_shader_textured_smooth_envadd_assembly), \
+            src, V3D_ARRAY_SIZE(src), &v3d_shader_variants[variant])) \
+        return FALSE;
+    SENVADD_AT(g_fragment_shader_textured_smooth_alphatest_assembly, "fragment_textured_smooth_envadd_alphatest",
+               V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_SMOOTH_ENVADD_ALPHATEST)
+    SENVADD_AT(g_fragment_shader_textured_smooth_alphatest_greater_assembly, "fragment_textured_smooth_envadd_alphatest_greater",
+               V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_SMOOTH_ENVADD_ALPHATEST_GREATER)
+    SENVADD_AT(g_fragment_shader_textured_smooth_alphatest_less_assembly, "fragment_textured_smooth_envadd_alphatest_less",
+               V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_SMOOTH_ENVADD_ALPHATEST_LESS)
+    SENVADD_AT(g_fragment_shader_textured_smooth_alphatest_equal_assembly, "fragment_textured_smooth_envadd_alphatest_equal",
+               V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_SMOOTH_ENVADD_ALPHATEST_EQUAL)
+    SENVADD_AT(g_fragment_shader_textured_smooth_alphatest_lequal_assembly, "fragment_textured_smooth_envadd_alphatest_lequal",
+               V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_SMOOTH_ENVADD_ALPHATEST_LEQUAL)
+    SENVADD_AT(g_fragment_shader_textured_smooth_alphatest_notequal_assembly, "fragment_textured_smooth_envadd_alphatest_notequal",
+               V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_SMOOTH_ENVADD_ALPHATEST_NOTEQUAL)
+    SENVADD_AT(g_fragment_shader_textured_smooth_alphatest_never_assembly, "fragment_textured_smooth_envadd_alphatest_never",
+               V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_SMOOTH_ENVADD_ALPHATEST_NEVER)
+#undef SENVADD_AT
 
     /* Remaining alpha_func variants: 5 comparison functions x
      * the same 3 shapes the GEQUAL/GREATER families already use. Every
