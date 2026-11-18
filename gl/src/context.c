@@ -629,6 +629,7 @@ void GLScissor(GLcontext context, GLint x, GLint y, GLsizei width, GLsizei heigh
 
 void MGLFlushPendingRender(GLcontext context);
 static void MGLSubmitterStop(GLcontext context);
+static GLboolean MGLSubmitterIsCallers(GLcontext context);
 
 /* THE HVS DISPLAY LIST, for the flip that writes its own plane pointer.
  *
@@ -1334,6 +1335,26 @@ Duh:
 static void vid_CloseWindow(GLcontext context)
 {
 	D(("vid_CloseWindow: entry, bitmapLock=%lx\n", (ULONG)context->bitmapLock));
+
+	/* The submit task goes first, exactly as in vid_CloseDisplay: collect the
+	 * frame in flight, then wind the task down. Every context shape gets one
+	 * at its first present (MGLSubmitterStart), so a window or bitmap context
+	 * that skipped this left the task running -- its 16 KB stack, its
+	 * timer.device request and three signals of the application's task --
+	 * on every delete, and after about five contexts the application had no
+	 * signals left for a new submitter and every frame was dropped. No-ops on
+	 * the open-failure paths, where no task exists yet.
+	 *
+	 * ONLY FROM THE TASK THAT OWNS IT -- the one that presented first. The
+	 * collect and the stop wait on the owner's signals and free them, so from
+	 * any other task they would hang (the reply goes to the owner) or free
+	 * that task's bits. A context deleted from another task than the one that
+	 * drew with it keeps its submit task, as every one did before. */
+	if (MGLSubmitterIsCallers(context))
+	{
+		MGLFlushPendingRender(context);
+		MGLSubmitterStop(context);
+	}
 
 	if (context->bitmapLock)
 	{
@@ -2470,6 +2491,16 @@ static GLboolean MGLSubmitterStart(GLcontext context)
 	D(("MGLSubmitterStart: submit task running at pri %ld, timer %s\n",
 	   (LONG)s->task->tc_Node.ln_Pri, s->timerIO ? "armed" : "UNAVAILABLE"));
 	return GL_TRUE;
+}
+
+/* TRUE when the calling task may collect and stop the submitter: there is
+ * none, or the caller is its owner, whose signals its reply port and death
+ * signal are. */
+static GLboolean MGLSubmitterIsCallers(GLcontext context)
+{
+	struct MGLSubmitter *s = context->submitter;
+
+	return (GLboolean)(s == NULL || s->owner == FindTask(NULL));
 }
 
 /* Callers must have collected any outstanding reply first: there is one
