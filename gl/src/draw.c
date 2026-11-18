@@ -754,6 +754,8 @@ static const UBYTE g_shader_variant[] =
 	V3D_SHADER_VARIANT_COORDINATE_BESWAP,                         /*  96 */
 	V3D_SHADER_VARIANT_FRAGMENT_MULTITEXTURE_ADD,                 /*  97 */
 	V3D_SHADER_VARIANT_FRAGMENT_MULTITEXTURE_ADD_FOG,             /*  98 */
+	V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_COLORMOD_ENVDECAL,       /*  99 */
+	V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_SMOOTH_ENVDECAL,         /* 100 */
 };
 
 /* EXACTLY ONE ENTRY PER VARIANT, checked by the compiler: a table one short
@@ -2599,6 +2601,7 @@ static void gl_EmitPrimitiveV3DExOne(GLcontext context, int* indices, int count,
 	GLboolean replace_white;
 	GLboolean env_add;
 	GLboolean env_blend;
+	GLboolean env_decal;
 	GLboolean clipspace_combined;
 	GLboolean clipspace_multitextured;
 	GLboolean lit;
@@ -3129,24 +3132,43 @@ static void gl_EmitPrimitiveV3DExOne(GLcontext context, int* indices, int count,
 	 * read. Per-draw dispatch terms are measurable fps on this renderer, and
 	 * every draw in every game arrives here with GL_MODULATE.
 	 *
-	 * GL_REPLACE and GL_DECAL need no shader: white as the primary colour makes
-	 * the modulate the textured shaders already compute into the identity.
-	 * GL_ADD and GL_BLEND are different arithmetic and have their own, for the
-	 * two base shapes only -- `combined` and the terminal flat-textured case.
-	 * Fog, alpha test, lighting, smooth points and multitexture each dispatch
-	 * into a family with no GL_ADD or GL_BLEND member, so such a draw renders
-	 * GL_MODULATE and says so once per run. */
+	 * GL_REPLACE needs no shader, nor GL_DECAL with a texture without alpha:
+	 * white as the primary colour makes the modulate the textured shaders
+	 * already compute into the identity. GL_ADD, GL_BLEND and GL_DECAL with
+	 * alpha are different arithmetic and have their own, for the two base
+	 * shapes only -- `combined` and the terminal flat-textured case. Fog, alpha
+	 * test, lighting, smooth points and multitexture each dispatch into a
+	 * family with none of those, so such a draw renders GL_ADD and GL_BLEND as
+	 * GL_MODULATE, saying so once per run, and GL_DECAL as GL_REPLACE. */
 	replace_white = GL_FALSE;
 	env_add       = GL_FALSE;
 	env_blend     = GL_FALSE;
+	env_decal     = GL_FALSE;
 	if (bound_tex)
 	{
 		GLenum e0 = context->TexEnv[0];
 
 		switch (e0)
 		{
-			case GL_REPLACE:
 			case GL_DECAL:
+				/* DECAL is REPLACE only for a texture without alpha. With
+				 * alpha it blends the texel over the fragment colour by the
+				 * texel's alpha (GL 1.1 table 3.11), and drawing it as
+				 * REPLACE put the texel's colour everywhere -- a clear texel
+				 * included. Its own shaders (the ENVDECAL pair) for the two
+				 * base shapes, as GL_ADD; anything else stays on the old
+				 * path. Formats for which GL leaves DECAL undefined
+				 * (LUMINANCE, LUMINANCE_ALPHA, ALPHA) take this blend too. */
+				if (!bound_tex->no_alpha && !fog && !alphatest && !smooth_alphatest
+				    && !lit && !smooth_point && !multitextured)
+				{
+					env_decal = GL_TRUE;
+					break;
+				}
+				replace_white = GL_TRUE;
+				break;
+
+			case GL_REPLACE:
 				replace_white = GL_TRUE;
 				break;
 
@@ -4696,8 +4718,9 @@ static void gl_EmitPrimitiveV3DExOne(GLcontext context, int* indices, int count,
 	/* THE ENVIRONMENT ARM, ahead of everything: 93/94 for a combined draw and
 	 * 91/92 for the flat one. False for every draw in every game, so the chain
 	 * below is reached through a single comparison. */
-	frag_code_offset = (env_add || env_blend)
-	                   ? (combined ? (env_add ? 93 : 94) : (env_add ? 91 : 92)) :
+	frag_code_offset = (env_add || env_blend || env_decal)
+	                   ? (combined ? (env_add ? 93 : (env_decal ? V3D_SLOT(V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_SMOOTH_ENVDECAL) : 94))
+	                               : (env_add ? 91 : (env_decal ? V3D_SLOT(V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_COLORMOD_ENVDECAL) : 92))) :
 	                   lit ? (multitextured ? 86 :
 	                          smooth_point ? (textured ? 69 : 67) :
 	                          lit_alphatest ? lit_alphatest_code_offset :

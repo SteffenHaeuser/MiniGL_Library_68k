@@ -2220,6 +2220,45 @@ static const char* g_fragment_shader_textured_colormod_envadd_assembly[] = {
 
 
 /*
+ * TEXTURED, FLAT, GL_DECAL (a texture with alpha). The envadd shader above with
+ * GL 1.1's DECAL combine: Cv = Cf + At * (Ct - Cf), Av = Af -- the fragment
+ * colour where the texel is clear, the texel where it is opaque. Consumes the
+ * same four colour uniforms in the same order (r, g, b, a). An RGB texture
+ * (At = 1) never comes here: DECAL is REPLACE for it, which draw.c draws with
+ * the cheaper white-primary trick.
+ */
+static const char* g_fragment_shader_textured_colormod_envdecal_assembly[] = {
+    "nop ; nop ; ldvary.r0 ; wrtmuc",
+    "nop ; fmul r1, r0, rf0 ; wrtmuc",
+    "fadd rf6, r1, r5 ; nop ; ldvary.r0",
+    "nop ; fmul r1, r0, rf0",
+    "fadd rf5, r1, r5 ; nop",
+    "nop ; nop",
+    "or tmut, rf5, rf5 ; nop ; thrsw",
+    "nop ; nop ; thrsw",
+    "or tmus, rf6, rf6 ; nop",
+
+    "nop ; nop ; ldtmu.rf4",
+    "nop ; nop ; ldtmu.rf3",
+
+    "nop ; nop ; ldunifrf.rf5",                 /* Cf, channel 0 */
+    "fsub r0, rf4.l, rf5 ; nop",
+    "nop ; fmul r0, r0, rf3.h",
+    "fadd rf7, rf5, r0 ; nop ; ldunifrf.rf5",   /* channel 1 */
+    "fsub r0, rf4.h, rf5 ; nop",
+    "nop ; fmul r0, r0, rf3.h",
+    "fadd rf8, rf5, r0 ; nop ; ldunifrf.rf5",   /* channel 2 */
+    "fsub r0, rf3.l, rf5 ; nop",
+    "nop ; fmul r0, r0, rf3.h",
+    "fadd rf9, rf5, r0 ; nop ; ldunifrf.rf10",  /* Av = Af */
+
+    "vfpack tlb, rf7, rf8  ; nop ; thrsw",
+    "vfpack tlb, rf9, rf10 ; nop",
+    "nop                   ; nop",
+};
+
+
+/*
  * Textured + SMOOTH + blend, software (ldtlb) path -- the three-way
  * combination none of the shaders above cover. A splice of two existing
  * pieces:
@@ -3419,6 +3458,73 @@ static const char* g_fragment_shader_textured_smooth_envadd_assembly[] = {
 
     "vfpack tlb, rf7, rf8  ; nop ; thrsw", // thread-end thrsw
     "vfpack tlb, rf9, rf10 ; nop",
+    "nop                   ; nop",
+};
+
+/*
+ * TEXTURED, SMOOTH, GL_DECAL (a texture with alpha): the envadd shader above
+ * with the DECAL combine -- see the flat one.
+ */
+static const char* g_fragment_shader_textured_smooth_envdecal_assembly[] = {
+    /* [unchanged from g_fragment_shader_assembly] S/T reconstruction. */
+    "nop ; nop ; ldvary.r0 ; wrtmuc",
+    "nop ; fmul r1, r0, rf0 ; wrtmuc",
+    "fadd rf6, r1, r5 ; nop ; ldvary.r0",
+    "nop ; fmul r1, r0, rf0",
+    "fadd rf5, r1, r5 ; nop",
+
+    /* [unchanged] wait, write T/S into TMU, thrsw pair, ldtmu x2. */
+    "nop ; nop",
+    "or tmut, rf5, rf5 ; nop ; thrsw",
+    "nop ; nop ; thrsw",
+    "or tmus, rf6, rf6 ; nop",
+    "nop ; nop ; ldtmu.rf4", // texel channel pair 0,1 (.l,.h)
+    "nop ; nop ; ldtmu.rf3", // texel channel pair 2,3 (.l,.h)
+
+    /* Color-varying reads happen here, after ldtmu rather than before;
+     * the position is inert either way.
+     *
+     * The 6 floats per vertex this shader consumes (s,t,r,g,b,a) cannot be
+     * declared as ONE attribute record: the hardware's vec_size field is
+     * only 2 bits, so 4 components is the absolute maximum a single
+     * attribute record can represent. draw.c therefore splits them into
+     * two records, 4 + 2 components (see its glShaderStateAttributeRecord
+     * call site and v3d_vertex.h). */
+    "nop ; nop ; ldvary.r0",    // load r/w
+    "nop ; fmul r1, r0, rf0",   // r1 = r/w * w
+    "fadd rf20, r1, r5 ; nop", // rf20 = true vertex red
+
+    "nop ; nop ; ldvary.r0",    // load g/w
+    "nop ; fmul r1, r0, rf0",   // r1 = g/w * w
+    "fadd rf21, r1, r5 ; nop", // rf21 = true vertex green
+
+    "nop ; nop ; ldvary.r0",    // load b/w
+    "nop ; fmul r1, r0, rf0",   // r1 = b/w * w
+    "fadd rf22, r1, r5 ; nop", // rf22 = true vertex blue
+
+    "nop ; nop ; ldvary.r0",    // load a/w
+    "nop ; fmul r1, r0, rf0",   // r1 = a/w * w
+    "fadd rf23, r1, r5 ; nop", // rf23 = true vertex alpha
+
+    /* modulate: texel component * vertex-color component. The CPU side
+     * (draw.c's texbuf/texbuf2 population) swaps which value (b vs r) it
+     * writes into which buffer slot, to compensate for a cross-wiring
+     * between the two split attribute records -- see draw.c's own comment
+     * on that swap -- so rf20/rf21/rf22/rf23 hold true vertex
+     * red/green/blue/alpha here. */
+    /* GL_DECAL (a texture with alpha): Cv = Cp + At * (Ct - Cp), Av = Ap. */
+    "fsub r0, rf4.l, rf20 ; nop",
+    "nop ; fmul r0, r0, rf3.h",
+    "fadd rf7, rf20, r0 ; nop",
+    "fsub r0, rf4.h, rf21 ; nop",
+    "nop ; fmul r0, r0, rf3.h",
+    "fadd rf8, rf21, r0 ; nop",
+    "fsub r0, rf3.l, rf22 ; nop",
+    "nop ; fmul r0, r0, rf3.h",
+    "fadd rf9, rf22, r0 ; nop",
+
+    "vfpack tlb, rf7, rf8  ; nop ; thrsw", // thread-end thrsw
+    "vfpack tlb, rf9, rf23 ; nop",
     "nop                   ; nop",
 };
 
@@ -10393,6 +10499,16 @@ int v3d_assemble_builtin_shaders(V3DDevice* device)
     if (!v3d_assemble_one_shader(&device->deviceInfo, "fragment_shader_textured_colormod_envadd",
                                   g_fragment_shader_textured_colormod_envadd_assembly, V3D_ARRAY_SIZE(g_fragment_shader_textured_colormod_envadd_assembly),
                                   &v3d_shader_variants[V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_COLORMOD_ENVADD]))
+        return FALSE;
+
+    if (!v3d_assemble_one_shader(&device->deviceInfo, "fragment_shader_textured_colormod_envdecal",
+                                  g_fragment_shader_textured_colormod_envdecal_assembly, V3D_ARRAY_SIZE(g_fragment_shader_textured_colormod_envdecal_assembly),
+                                  &v3d_shader_variants[V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_COLORMOD_ENVDECAL]))
+        return FALSE;
+
+    if (!v3d_assemble_one_shader(&device->deviceInfo, "fragment_shader_textured_smooth_envdecal",
+                                  g_fragment_shader_textured_smooth_envdecal_assembly, V3D_ARRAY_SIZE(g_fragment_shader_textured_smooth_envdecal_assembly),
+                                  &v3d_shader_variants[V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_SMOOTH_ENVDECAL]))
         return FALSE;
 
     /* Remaining alpha_func variants: 5 comparison functions x

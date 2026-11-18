@@ -448,6 +448,11 @@ enum {
     V3D_SHADER_VARIANT_FRAGMENT_MULTITEXTURE_ADD,
     V3D_SHADER_VARIANT_FRAGMENT_MULTITEXTURE_ADD_FOG,
 
+    /* GL_DECAL on unit 0 for a texture with alpha, the two base textured
+     * shapes (the envadd pair's twins). */
+    V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_COLORMOD_ENVDECAL,
+    V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_SMOOTH_ENVDECAL,
+
     /* Counts the entries above: no literal to keep in step, so two appends
      * merged from different changes cannot leave it short. */
     V3D_MAX_SHADER_VARIANTS
