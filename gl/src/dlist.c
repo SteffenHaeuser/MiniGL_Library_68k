@@ -47,11 +47,10 @@
  *     A list whose effect depends on, say, a glBindTexture inside it will not
  *     reproduce that on replay.
  *
- *   - CAPACITY. A capture can only hold what the vertex buffer held, so a block
- *     longer than VertexBufferSize is truncated at capture exactly as it would be
+ *   - CAPACITY. A capture can only hold what the vertex buffer held. The buffer
+ *     grows with the block up to MGL_VB_GROW_MAX (65,536, gl.h), so scene03's
+ *     64,516 fits; a longer block is truncated at capture exactly as it would be
  *     when drawn directly, with GL_OUT_OF_MEMORY already flagged by GLVertex4f.
- *     scene03's 64,516 needs mglChooseVertexBufferSize before MGLCreateContext;
- *     glutInit already asks for 65,536.
  *
  *   - One list namespace, file-static rather than per-context. GL scopes lists to a
  *     context share group; this driver runs one context at a time (MGLCreateContext

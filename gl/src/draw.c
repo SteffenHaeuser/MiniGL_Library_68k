@@ -5114,8 +5114,8 @@ void dh_DrawLine(GLcontext context, MGLPolygon *poly)
  * The vertex numbers 0..VertexBufferSize-1, for every draw below whose index
  * list is just the vertices in order. One glBegin/glEnd may carry up to
  * VertexBufferSize vertices, which the application chooses, so this table is
- * allocated with the vertex buffer, at its size (MGLInitContext), and freed
- * with it (MGLDeleteContext).
+ * allocated with the vertex buffer, at its size (MGLInitContext), regrown
+ * with it (mgl_GrowVertexBuffer), and freed with it (MGLDeleteContext).
  */
 static int *s_seq = NULL;
 static int  s_seq_size = 0;
@@ -5128,16 +5128,20 @@ void d_FreeSeq(void)
 	s_seq_size = 0;
 }
 
+/* The new table is made before the old one goes, so a failure (the vertex
+ * buffer growing, mgl_GrowVertexBuffer) leaves the old table and its size in
+ * place instead of none. */
 GLboolean d_AllocSeq(int size)
 {
-	int i;
+	int  i;
+	int *seq = malloc(sizeof(int) * size);
 
-	d_FreeSeq();
-	s_seq = malloc(sizeof(int) * size);
-	if (!s_seq)
+	if (!seq)
 		return GL_FALSE;
 	for (i = 0; i < size; i++)
-		s_seq[i] = i;
+		seq[i] = i;
+	d_FreeSeq();
+	s_seq = seq;
 	s_seq_size = size;
 	return GL_TRUE;
 }

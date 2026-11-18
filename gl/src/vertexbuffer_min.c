@@ -58,6 +58,7 @@
 
 extern void fog_Set(GLcontext context);
 extern void GLDrawElements(GLcontext context, GLenum mode, GLsizei count, GLenum type, const GLvoid *indices);
+extern GLboolean mgl_GrowVertexBuffer(GLcontext context);   /* context.c */
 extern void d_DrawTriangles(GLcontext context);
 extern void d_DrawPoints(GLcontext context);
 extern void d_DrawLines(GLcontext context);
@@ -186,7 +187,8 @@ void GLArrayElement(GLcontext context, GLint i)
 	 * function that advances VertexBufferPointer, and ElementIndex/ElementTexS/
 	 * ElementTexT are all sized to VertexBufferSize. Unguarded it overran three
 	 * allocations at once. */
-	if (context->VertexBufferPointer >= context->VertexBufferSize)
+	if (context->VertexBufferPointer >= context->VertexBufferSize
+	    && !mgl_GrowVertexBuffer(context))
 	{
 		GLFlagError(context, 1, GL_OUT_OF_MEMORY);
 		return;
@@ -481,19 +483,36 @@ void GLColor3ubv(GLcontext context, GLubyte *v)
  * GLNormal3f pushes onto context->NormalBuffer[++NormalBufferPointer]; the
  * buffer is allocated by MGLInitContext with one entry per vertex-buffer slot.
  * The normal buffer, in place of per-vertex normals, is Surgeon's (MiniGL).
- * No lighting is implemented in this port: the normals' only reader is
- * sphere-map texgen (draw.c's v_GenTexCoords).
+ * The normals' readers are the lit vertex shaders and sphere-map texgen
+ * (draw.c's v_GenTexCoords).
  *
- * The bound check is the same one GLVertex4f carries, for the same reason: the
- * pointer only ever advances inside a glBegin/glEnd block, so a block longer
- * than the buffer would otherwise write past the allocation. GL_OUT_OF_MEMORY
- * is the error GL specifies for an implementation limit reached this way.
+ * OUTSIDE A BLOCK only the current normal matters -- GLBegin copies
+ * NormalBuffer[NormalBufferPointer] to slot 0 and rewinds, and glGet reads the
+ * same slot -- so the normal goes to slot 1 and the pointer stays there. It
+ * used to advance on every call too, so a program that sets normals between
+ * array draws and never calls glBegin got GL_OUT_OF_MEMORY after 1023 calls
+ * (and, with the buffers growing, would grow them for nothing).
+ *
+ * Inside a block the bound check is the same one GLVertex4f carries: the
+ * buffers grow (mgl_GrowVertexBuffer), and only when that fails is the normal
+ * dropped with GL_OUT_OF_MEMORY, the error GL specifies for an implementation
+ * limit reached this way.
  */
 void GLNormal3f(GLcontext context, GLfloat x, GLfloat y, GLfloat z)
 {
 	GLuint nbp;
 
-	if (context->NormalBufferPointer + 1 >= context->VertexBufferSize)
+	if (context->CurrentPrimitive == GL_BASE)
+	{
+		context->NormalBufferPointer = 1;
+		context->NormalBuffer[1].x = x;
+		context->NormalBuffer[1].y = y;
+		context->NormalBuffer[1].z = z;
+		return;
+	}
+
+	if (context->NormalBufferPointer + 1 >= context->VertexBufferSize
+	    && !mgl_GrowVertexBuffer(context))
 	{
 		GLFlagError(context, 1, GL_OUT_OF_MEMORY);
 		return;
@@ -732,7 +751,10 @@ void GLVertex4f(GLcontext context, GLfloat x, GLfloat y, GLfloat z, GLfloat w)
 	 */
 	MGLVertex *tv;
 
-	if (context->VertexBufferPointer >= context->VertexBufferSize)
+	/* Full: the buffers grow (mgl_GrowVertexBuffer, context.c); only when
+	 * that fails is the vertex lost with GL_OUT_OF_MEMORY. */
+	if (context->VertexBufferPointer >= context->VertexBufferSize
+	    && !mgl_GrowVertexBuffer(context))
 	{
 		GLFlagError(context, 1, GL_OUT_OF_MEMORY);
 		return;

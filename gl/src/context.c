@@ -1790,6 +1790,97 @@ void mglChooseVertexBufferSize(int size)
 	g_req.vertexBufferSize = size;
 }
 
+/*
+ * THE PER-VERTEX BUFFERS GROW WITH THE BLOCK. Every one of them -- the vertex
+ * buffer, the normal buffer, the glArrayElement index and texcoord snapshots,
+ * and draw.c's vertex-number table s_seq -- was sized once, at MGLInitContext,
+ * to mglChooseVertexBufferSize's value (1024 by default), and a glBegin/glEnd
+ * block longer than that lost every vertex past the limit with
+ * GL_OUT_OF_MEMORY. GL has no such limit and clients do not expect one: a
+ * 1,000-vertex mesh or a few hundred particles as one GL_QUADS block are
+ * ordinary, and RadeonGL's and GLTron's demos stopped on it.
+ *
+ * Called by GLVertex4f, GLNormal3f (inside a block only) and GLArrayElement
+ * when the block reaches the end: the size doubles, up to MGL_VB_GROW_MAX
+ * (gl.h). Nothing outside the open block points into these buffers -- the
+ * draws copy vertices into their own attribute memory at emit time, and a
+ * display-list replay swaps its own batch in and back -- except the array
+ * pointers MGLInitContext aims at VertexBuffer as placeholders (and
+ * GLGetPointerv recognises by address), which are moved along. So moving them
+ * mid-block is safe. All-or-nothing: on a failed allocation the old buffers
+ * stay, s_seq included, and the caller reports GL_OUT_OF_MEMORY as before.
+ * The grown size stays for the context's life. WBuffer is not grown: nothing
+ * in the core reads it.
+ */
+GLboolean mgl_GrowVertexBuffer(GLcontext context)
+{
+	extern GLboolean d_AllocSeq(int size);
+	GLuint     oldsize = context->VertexBufferSize;
+	GLuint     newsize;
+	MGLVertex *oldvb = context->VertexBuffer;
+	MGLVertex *vb;
+	MGLNormal *nb;
+	GLfloat   *ts, *tt;
+	GLuint    *ei;
+
+	if (oldsize >= MGL_VB_GROW_MAX)
+		return GL_FALSE;
+	newsize = oldsize * 2;
+	if (newsize < 256)
+		newsize = 256;
+	if (newsize > MGL_VB_GROW_MAX)
+		newsize = MGL_VB_GROW_MAX;
+
+	vb = malloc(sizeof(MGLVertex) * newsize);
+	nb = malloc(sizeof(MGLNormal) * newsize);
+	ei = malloc(sizeof(GLuint) * newsize);
+	ts = malloc(sizeof(GLfloat) * newsize);
+	tt = malloc(sizeof(GLfloat) * newsize);
+	/* d_AllocSeq allocates the new table before it frees the old one, so a
+	 * failure leaves the old table in place. */
+	if (!vb || !nb || !ei || !ts || !tt || !d_AllocSeq((int)newsize))
+		goto fail;
+
+	memcpy(vb, context->VertexBuffer, sizeof(MGLVertex) * oldsize);
+	memcpy(nb, context->NormalBuffer, sizeof(MGLNormal) * oldsize);
+	memcpy(ei, context->ElementIndex, sizeof(GLuint) * oldsize);
+	memcpy(ts, context->ElementTexS, sizeof(GLfloat) * oldsize);
+	memcpy(tt, context->ElementTexT, sizeof(GLfloat) * oldsize);
+
+	/* The placeholders MGLInitContext set for arrays the application has not
+	 * pointed anywhere yet follow the buffer, or glGetPointerv would answer a
+	 * freed address instead of NULL and a draw would read freed memory. */
+	if (context->ArrayPointer.verts == (UBYTE *)&oldvb->v.x)
+		context->ArrayPointer.verts = (UBYTE *)&vb->v.x;
+	if (context->ArrayPointer.colors == (UBYTE *)&oldvb->color)
+		context->ArrayPointer.colors = (UBYTE *)&vb->color;
+	if (context->ArrayPointer.texcoords == (UBYTE *)&oldvb->v.u0)
+		context->ArrayPointer.texcoords = (UBYTE *)&vb->v.u0;
+
+	free(context->VertexBuffer);
+	free(context->NormalBuffer);
+	free(context->ElementIndex);
+	free(context->ElementTexS);
+	free(context->ElementTexT);
+
+	context->VertexBuffer     = vb;
+	context->NormalBuffer     = nb;
+	context->ElementIndex     = ei;
+	context->ElementTexS      = ts;
+	context->ElementTexT      = tt;
+	context->VertexBufferSize = newsize;
+	D(("mgl_GrowVertexBuffer: %ld -> %ld vertices\n", (LONG)oldsize, (LONG)newsize));
+	return GL_TRUE;
+
+fail:
+	if (vb) free(vb);
+	if (nb) free(nb);
+	if (ei) free(ei);
+	if (ts) free(ts);
+	if (tt) free(tt);
+	return GL_FALSE;
+}
+
 void mglChooseMtexBufferSize(int size)
 {
 	int align = size % 4; /* bufferindex is 1/4 size */
