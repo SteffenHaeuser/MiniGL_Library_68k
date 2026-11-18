@@ -4340,14 +4340,41 @@ void MGLSwitchDisplay(GLcontext context)
 	if (context->ExternalBitMap)
 		return;
 
-	/* Windowed mode: unchanged from the original -- real AmigaOS/CGX
-	 * ClipBlit, no Warp3D coupling. */
-	ClipBlit(context->v3dRastPort,0,0,
-		context->v3dWindow->RPort, context->v3dWindow->BorderLeft,
-		context->v3dWindow->BorderTop,
-		context->v3dWindow->Width-context->v3dWindow->BorderLeft-context->v3dWindow->BorderRight,
-		context->v3dWindow->Height-context->v3dWindow->BorderTop-context->v3dWindow->BorderBottom,
-		0xC0);
+	/* Windowed mode: the original's ClipBlit, with two corrections.
+	 *
+	 * NEVER WIDER THAN THE RENDER TARGET. The size used to be the window's
+	 * CURRENT inner area, while the off-screen bitmap keeps the size it had
+	 * at create (MGLResizeContext leaves window contexts alone). A window
+	 * the user or the program enlarged made ClipBlit read past the bitmap
+	 * into whatever memory follows it. Clamped to the context's own size,
+	 * the area beyond it is simply left to the window.
+	 *
+	 * A GIMMEZEROZERO WINDOW'S RastPort IS ALREADY THE INNER AREA, so its
+	 * origin is (0,0); the border offsets put the picture down and to the
+	 * right and cut its far edges off. */
+	{
+		struct Window *win = context->v3dWindow;
+		LONG dx, dy, w, h;
+
+		if (win->Flags & WFLG_GIMMEZEROZERO)
+		{
+			dx = 0;
+			dy = 0;
+		}
+		else
+		{
+			dx = win->BorderLeft;
+			dy = win->BorderTop;
+		}
+		w = win->Width  - win->BorderLeft - win->BorderRight;
+		h = win->Height - win->BorderTop  - win->BorderBottom;
+		if (w > (LONG)context->backend.width)
+			w = (LONG)context->backend.width;
+		if (h > (LONG)context->backend.height)
+			h = (LONG)context->backend.height;
+		if (w > 0 && h > 0)
+			ClipBlit(context->v3dRastPort, 0, 0, win->RPort, dx, dy, w, h, 0xC0);
+	}
 }
 
 
