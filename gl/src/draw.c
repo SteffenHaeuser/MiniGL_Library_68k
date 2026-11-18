@@ -5559,6 +5559,13 @@ static void d_DrawWireframeLocked(GLcontext context, int nidx, GLenum type,
 	gl_EmitPrimitiveV3D(context, s_wire, w * 2, V3D_PRIM_LINES, GL_FALSE, w * 2);
 }
 
+/* WIREFRAME_WANTED for the array paths (vertexarray.c, vertexelements.c),
+ * which must keep quads whole when it holds -- see their GL_QUADS branches. */
+int d_WireframeWanted(GLcontext context)
+{
+	return WIREFRAME_WANTED(context) ? 1 : 0;
+}
+
 /*
  * Entered from the top of each polygon d_Draw*, which passes its own primitive
  * -- so immediate mode, the array paths and a display-list replay all reach it,
