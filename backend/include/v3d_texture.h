@@ -276,6 +276,12 @@ int  v3d_texture_rename(V3DDevice* device, V3DTexture* tex, int copy_old);
  * full, in which case the caller must fall back. */
 int  v3d_texture_park_mem(V3DDevice* device, v3d_mem* mem);
 
+/* Park a block that nothing will want back -- a deleted texture's, or the
+ * level-0 block a mip-chain promotion left behind: the drain FREES it
+ * instead of keeping it in the recycling pool, which only renames draw
+ * from. Same return as v3d_texture_park_mem. */
+int  v3d_texture_retire_mem(V3DDevice* device, v3d_mem* mem);
+
 /* Everything parked so far may be named by the command list this present
  * submits, so it becomes releasable at the next successful render wait.
  * Call once per present, before any path that can drop the frame
