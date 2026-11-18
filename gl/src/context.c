@@ -4909,7 +4909,9 @@ void MGLDeleteContext(GLcontext context)
 		dl_FreeAll();
 	}
 
+	/* Zeroed with the free: mglTexMemStat below walks the table. */
 	if (context->textureObjects) free(context->textureObjects);
+	context->textureObjects = NULL;
 
 	if (context->GeneratedTextures) free (context->GeneratedTextures);
 
