@@ -1508,6 +1508,14 @@ void GLTexImage2DNoMIP(GLcontext context, GLenum gltarget, GLint level, GLint in
 		GLFlagError(context, srcfmt < 0, GL_INVALID_ENUM);
 		if (srcfmt < 0) return;
 
+		/* NULL pixels: the level exists without data (GL 1.1 3.8.1). Never
+		 * read a source from address 0 -- see v3d_texture_define_level. */
+		if (pixels == NULL)
+		{
+			v3d_texture_define_level(&context->device, mip, (v3d_u8)level, mip->no_alpha);
+			return;
+		}
+
 		/* The level inherits the texture's no_alpha, set from level 0's
 		 * internalformat: GL calls a chain with mismatched formats
 		 * incomplete anyway. */
@@ -1624,7 +1632,21 @@ void GLTexImage2DNoMIP(GLcontext context, GLenum gltarget, GLint level, GLint in
 	 * Must follow v3d_texture_alloc, whose memset clears the field. */
 	tex->no_alpha = (v3d_u8)tex_InternalFormatNoAlpha(internalformat);
 
-	if (srcfmt == V3D_SRCFMT_RGBA8 && !tex->no_alpha
+	if (pixels == NULL)
+	{
+		/* GL 1.1 3.8.1: NULL pixels allocate the texture with undefined
+		 * contents -- the usual way to make a render-to-texture target before
+		 * glCopyTexSubImage2D. Nothing is read: the copy below used to read
+		 * width x height texels from address 0, i.e. the Amiga's chip RAM,
+		 * CIAs and custom-chip registers over the real bus -- 16.5 s for an
+		 * empty 2048x2048 RGB texture, and an RGBA one froze the machine on
+		 * the custom-chip strobes. A new allocation is MEMF_CLEAR, so the
+		 * texture starts transparent black, and an RGB one opaque black (GL
+		 * samples alpha 1 from it; see v3d_texture_define_level); a same-size
+		 * RGBA re-definition keeps its old texels, which GL equally allows. */
+		v3d_texture_define_level(&context->device, tex, 0, tex->no_alpha);
+	}
+	else if (srcfmt == V3D_SRCFMT_RGBA8 && !tex->no_alpha
 	    && tex_UnpackIsTrivial(context, width))
 	{
 		/* Already exactly what the backend wants -- no scratch buffer. */
@@ -1756,6 +1778,10 @@ void GLTexSubImage2DNoMIP(GLcontext context, GLenum target, GLint level, GLint x
 		if ((xoffset < 0) || (yoffset < 0) ||
 		    ((xoffset + width) > lvl_w) || ((yoffset + height) > lvl_h)) return;
 	}
+
+	/* No source, nothing to write -- and no read from address 0 (see
+	 * GLTexImage2DNoMIP's NULL case). */
+	if (pixels == NULL) return;
 
 	/* THE SAME THREE-TERM FAST PATH GLTexImage2DNoMIP HAS, and it needs all
 	 * three terms. The uploader takes a const source with its own stride and
