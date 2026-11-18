@@ -1447,7 +1447,13 @@ static void mgl_ReadColor(GLcontext context, GLint x, GLint y, GLsizei width, GL
 		{
 			const UBYTE *p = srcrow + (ULONG)wx * 4;
 			GLubyte *dst = dstrow + (ULONG)(pack->skippixels + (wx - x)) * (ULONG)(n * s);
-			ULONG b = p[0], g = p[1], r = p[2], al = p[3];
+			/* B,G,R,A in memory unless the target is R,G,B,A (TargetRGBA,
+			 * context.h) -- the scratch buffer included, which is stored
+			 * and loaded in the target's order. */
+			ULONG b = context->TargetRGBA ? p[2] : p[0];
+			ULONG g = p[1];
+			ULONG r = context->TargetRGBA ? p[0] : p[2];
+			ULONG al = p[3];
 			ULONG c[4];
 			int k;
 

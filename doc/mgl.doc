@@ -554,7 +554,8 @@ mgl.lib/MGLCreateContextFromBitMap
 		bitmap - a bitmap with FOUR BYTES PER PIXEL that LockBitMapTags
 		can lock. The size of the drawable is taken from the bitmap.
 		AllocBitMap(w, h, 32, BMF_MINPLANES|BMF_DISPLAYABLE, friend) is
-		what the driver allocates for itself and is what to pass.
+		what the driver allocates for itself and is what to pass, with a
+		friend whose pixel format is B8G8R8A8 or R8G8B8A8 (see NOTES).
 		
 		RESULT
 		context - Pointer to the created context, or NULL on failure.
@@ -568,6 +569,17 @@ mgl.lib/MGLCreateContextFromBitMap
 		bitmap reports depth 24 on CGX because alpha is not depth. A
 		16-bit bitmap is refused rather than rendered as garbage, since
 		V3D writes RGBA8 and this driver has no format-conversion step.
+		
+		THE BYTE ORDER FOLLOWS THE BITMAP'S CGX PIXEL FORMAT. A
+		PIXFMT_BGRA32 bitmap is written B,G,R,A and a PIXFMT_RGBA32 one
+		R,G,B,A, and glReadPixels reads either back right. The
+		alpha-first formats, A8R8G8B8 and A8B8G8R8, have no store order on
+		this hardware: they still get a context, written B,G,R,A as
+		before, so their colours come out wrong, and one warning goes to
+		the serial console. A friend of the Workbench is alpha-first
+		whenever the Workbench is. Window contexts follow the same rule
+		for their off-screen bitmap, a friend of the window's: on an
+		RGBA32 screen it is written R,G,B,A, on any other B,G,R,A.
 		
 		The bitmap must outlive the context and is never freed by the
 		driver.
@@ -9120,7 +9132,7 @@ mgl.lib/glutGet
 		not that), and GLUT_WINDOW_FORMAT_ID (the screen's display mode
 		ID, the AmigaOS counterpart of the X visual id GLUT returns).
 		
-		FIXED BY THE SURFACE, which is PIXFMT_BGRA32 throughout:
+		FIXED BY THE SURFACE, 32-bit B,G,R,A or R,G,B,A throughout:
 		GLUT_WINDOW_BUFFER_SIZE 32, RED, GREEN, BLUE and ALPHA_SIZE 8
 		each, GLUT_WINDOW_RGBA 1, GLUT_WINDOW_COLORMAP_SIZE 0 (GLUT's own
 		answer for an RGBA visual).
