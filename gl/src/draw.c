@@ -751,6 +751,20 @@ static const UBYTE g_shader_variant[] =
 	V3D_SHADER_VARIANT_FRAGMENT_MULTITEXTURE_ADD_FOG,             /*  98 */
 	V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_COLORMOD_ENVDECAL,       /*  99 */
 	V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_SMOOTH_ENVDECAL,         /* 100 */
+	V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_ENVADD_ALPHATEST,        /* 101 */
+	V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_ENVADD_ALPHATEST_GREATER,  /* 102 */
+	V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_ENVADD_ALPHATEST_LESS,   /* 103 */
+	V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_ENVADD_ALPHATEST_EQUAL,  /* 104 */
+	V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_ENVADD_ALPHATEST_LEQUAL, /* 105 */
+	V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_ENVADD_ALPHATEST_NOTEQUAL, /* 106 */
+	V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_ENVADD_ALPHATEST_NEVER,  /* 107 */
+	V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_SMOOTH_ENVADD_ALPHATEST, /* 108 */
+	V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_SMOOTH_ENVADD_ALPHATEST_GREATER,  /* 109 */
+	V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_SMOOTH_ENVADD_ALPHATEST_LESS,     /* 110 */
+	V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_SMOOTH_ENVADD_ALPHATEST_EQUAL,    /* 111 */
+	V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_SMOOTH_ENVADD_ALPHATEST_LEQUAL,   /* 112 */
+	V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_SMOOTH_ENVADD_ALPHATEST_NOTEQUAL, /* 113 */
+	V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_SMOOTH_ENVADD_ALPHATEST_NEVER,    /* 114 */
 };
 
 /* EXACTLY ONE ENTRY PER VARIANT, checked by the compiler: a table one short
@@ -3124,10 +3138,12 @@ static void gl_EmitPrimitiveV3DEx(GLcontext context, int* indices, int count, UB
 	 * white as the primary colour makes the modulate the textured shaders
 	 * already compute into the identity. GL_ADD, GL_BLEND and GL_DECAL with
 	 * alpha are different arithmetic and have their own, for the two base
-	 * shapes only -- `combined` and the terminal flat-textured case. Fog, alpha
-	 * test, lighting, smooth points and multitexture each dispatch into a
-	 * family with none of those, so such a draw renders GL_ADD and GL_BLEND as
-	 * GL_MODULATE, saying so once per run, and GL_DECAL as GL_REPLACE. */
+	 * shapes only -- `combined` and the terminal flat-textured case -- and so
+	 * has GL_ADD for those two under the alpha test (ENVADD_ALPHATEST). Fog,
+	 * any other alpha test, lighting, smooth points and multitexture each
+	 * dispatch into a family with none of those, so such a draw renders GL_ADD
+	 * and GL_BLEND as GL_MODULATE, saying so once per run, and GL_DECAL as
+	 * GL_REPLACE. */
 	replace_white = GL_FALSE;
 	env_add       = GL_FALSE;
 	env_blend     = GL_FALSE;
@@ -3162,6 +3178,45 @@ static void gl_EmitPrimitiveV3DEx(GLcontext context, int* indices, int count, UB
 
 			case GL_ADD:
 			case GL_BLEND:
+				/* GL_ADD under the alpha test, textured (Zod's hit flash:
+				 * GL_FLAT, glColor4ub, GL_ALPHA_TEST GL_GREATER 0): the alpha-
+				 * test shader of the same compare function with the GL_ADD
+				 * combine (the ENVADD_ALPHATEST variants, flat and smooth).
+				 * Same uniform stream as the alpha-test family of the shape
+				 * (flat: the four colour words, the threshold, the TLB word;
+				 * smooth: the threshold and the TLB word), so only the shader
+				 * changes. Not for an alpha-only texture, which stays
+				 * GL_MODULATE under GL_ADD (V3DTexture.alpha_only). */
+				if (e0 == GL_ADD && !bound_tex->alpha_only && smooth_alphatest && !fog && !lit
+				    && !smooth_point && !multitextured)
+				{
+					switch (smooth_alphatest_code_offset)
+					{
+						case 21: smooth_alphatest_code_offset = V3D_SLOT(V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_SMOOTH_ENVADD_ALPHATEST_GREATER); break;   /* GREATER */
+						case 28: smooth_alphatest_code_offset = V3D_SLOT(V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_SMOOTH_ENVADD_ALPHATEST_LESS); break;   /* LESS */
+						case 31: smooth_alphatest_code_offset = V3D_SLOT(V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_SMOOTH_ENVADD_ALPHATEST_EQUAL); break;   /* EQUAL */
+						case 34: smooth_alphatest_code_offset = V3D_SLOT(V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_SMOOTH_ENVADD_ALPHATEST_LEQUAL); break;   /* LEQUAL */
+						case 37: smooth_alphatest_code_offset = V3D_SLOT(V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_SMOOTH_ENVADD_ALPHATEST_NOTEQUAL); break;   /* NOTEQUAL */
+						case 25: smooth_alphatest_code_offset = V3D_SLOT(V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_SMOOTH_ENVADD_ALPHATEST_NEVER); break;   /* NEVER */
+						default: smooth_alphatest_code_offset = V3D_SLOT(V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_SMOOTH_ENVADD_ALPHATEST); break;   /* GEQUAL */
+					}
+					break;
+				}
+				if (e0 == GL_ADD && !bound_tex->alpha_only && alphatest && textured && !fog && !lit
+				    && !smooth_point && !multitextured)
+				{
+					switch (alphatest_code_offset)
+					{
+						case 19: alphatest_code_offset = V3D_SLOT(V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_ENVADD_ALPHATEST_GREATER); break;   /* GREATER */
+						case 27: alphatest_code_offset = V3D_SLOT(V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_ENVADD_ALPHATEST_LESS); break;   /* LESS */
+						case 30: alphatest_code_offset = V3D_SLOT(V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_ENVADD_ALPHATEST_EQUAL); break;   /* EQUAL */
+						case 33: alphatest_code_offset = V3D_SLOT(V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_ENVADD_ALPHATEST_LEQUAL); break;   /* LEQUAL */
+						case 36: alphatest_code_offset = V3D_SLOT(V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_ENVADD_ALPHATEST_NOTEQUAL); break;   /* NOTEQUAL */
+						case 24: alphatest_code_offset = V3D_SLOT(V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_ENVADD_ALPHATEST_NEVER); break;   /* NEVER */
+						default: alphatest_code_offset = V3D_SLOT(V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_ENVADD_ALPHATEST); break;   /* GEQUAL */
+					}
+					break;
+				}
 				if (!fog && !alphatest && !smooth_alphatest && !lit
 				    && !smooth_point && !multitextured)
 				{

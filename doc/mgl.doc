@@ -4979,12 +4979,13 @@ mgl.lib/glTexEnvi
 		for which GL leaves GL_DECAL undefined, take the alpha blend.
 
 		GL_BLEND, GL_ADD AND THE GL_DECAL BLEND ON UNIT 0 REACH TWO SHAPES: flat and
-		smooth textured. A fogged, alpha-tested, lit, multitextured or point-smooth
-		draw dispatches into its own fragment-shader family, none of which has a
-		unit-0 GL_BLEND, GL_ADD or GL_DECAL member, so such a draw renders GL_BLEND
-		and GL_ADD as GL_MODULATE, the first one in a run printing a line on the
-		serial console naming what excluded it, and GL_DECAL with the white trick,
-		whatever the texture.
+		smooth textured -- GL_ADD those two under the alpha test as well, added and
+		then tested, for every compare function. Any other fogged, alpha-tested,
+		lit, multitextured or point-smooth draw dispatches into a fragment-shader
+		family with no unit-0 GL_BLEND, GL_ADD or GL_DECAL member, so it renders
+		GL_BLEND and GL_ADD as GL_MODULATE, the first one in a run printing a line
+		on the serial console naming what excluded it, and GL_DECAL with the white
+		trick, whatever the texture.
 
 		GL_BLEND is not a framebuffer blend. All three of its operands are
 		fragment-side, so it composes with glBlendFunc rather than competing with
