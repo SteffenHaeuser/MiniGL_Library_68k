@@ -175,6 +175,18 @@ void dl_FreeAll(void)
 
 /* ---------------------------------------------------------------- names ---- */
 
+/* For glGet (others.c): the list being compiled (0 when none) and its mode
+ * (0 when none, as GL answers GL_LIST_MODE outside glNewList/glEndList). */
+GLuint dl_CompilingList(void)
+{
+    return s_compiling;
+}
+
+GLenum dl_CompilingMode(void)
+{
+    return (s_compiling != 0) ? s_mode : (GLenum)0;
+}
+
 /*
  * GL requires `range` CONSECUTIVE unused names and returns the first, or 0 if it
  * cannot. Consecutive matters: a caller may legitimately do
