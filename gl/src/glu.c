@@ -540,11 +540,11 @@ struct GLUquadricObj_t
 /*
  * The largest `slices` a GL_QUAD_STRIP ring can carry without losing vertices.
  *
- * A ring is 2*(slices+1) vertices, and everything past the buffer is dropped with
- * GL_OUT_OF_MEMORY flagged (vertexbuffer_min.c). Read from the live context rather
- * than hardcoded, because mglChooseVertexBufferSize can enlarge it -- glutInit asks
- * for 65536, which lifts the bound enormously and makes the clamp effectively inert
- * for any GLUT application.
+ * A ring is 2*(slices+1) vertices, and everything past the largest buffer is
+ * dropped with GL_OUT_OF_MEMORY flagged (vertexbuffer_min.c). The buffers grow with
+ * the block up to MGL_VB_GROW_MAX (65536, the size glutInit asks for), or start
+ * larger if mglChooseVertexBufferSize chose so; the bound follows that size, which
+ * makes the clamp effectively inert.
  *
  * THE NORMAL BUFFER IS THE BINDING CONSTRAINT, NOT THE VERTEX BUFFER, which is
  * why this is VertexBufferSize-1 and not VertexBufferSize. The two checks differ:
@@ -575,8 +575,12 @@ struct GLUquadricObj_t
  * cannot drift from a second. */
 GLint glu_MaxSlices(void)
 {
-    GLuint n = (mini_CurrentContext != NULL)
-                 ? mini_CurrentContext->VertexBufferSize : 1024;
+    /* The buffers grow with the block up to MGL_VB_GROW_MAX (gl.h), so that is
+     * the bound -- the live size would make the same call draw a coarser or a
+     * finer figure depending on whether some earlier block had grown them. */
+    GLuint n = (mini_CurrentContext != NULL
+                && mini_CurrentContext->VertexBufferSize > MGL_VB_GROW_MAX)
+                 ? mini_CurrentContext->VertexBufferSize : MGL_VB_GROW_MAX;
     GLint  m = (GLint)((n - 1u) / 2u) - 1;   /* -1: the normal buffer, see above */
     return (m < 3) ? 3 : m;
 }
