@@ -709,6 +709,46 @@ void v3d_texture_upload_rgba8_level(V3DDevice* device, V3DTexture* tex, v3d_u8 l
     tex->dirty = 0;
 }
 
+/* glTexImage2D(..., NULL): see the declaration. No source is read at all --
+ * reading one from address 0 walked the Amiga's chip RAM, CIAs and custom
+ * chips at bus speed (a 2048x2048 RGBA "empty" texture froze the machine). */
+void v3d_texture_define_level(V3DDevice* device, V3DTexture* tex, v3d_u8 level, v3d_u8 opaque)
+{
+    struct ExecBase* const SysBase = device->sysbase;
+    ULONG len;
+
+    if (level >= tex->num_levels) return;
+
+    if (opaque)
+    {
+        /* The level's bytes run from its offset to the next level's (the
+         * chain's order in memory is the layout's business, so the nearest
+         * higher offset is taken) or to the end of the block. Every texel
+         * becomes R,G,B,A = 0,0,0,255: on this big-endian host the word
+         * 0x000000FF. Uniform, so the tiling does not matter. */
+        v3d_u32 start = tex->levels[level].offset;
+        v3d_u32 end   = (v3d_u32)tex->texture_mem.size;
+        v3d_u32 *p, n;
+        v3d_u8 l;
+
+        for (l = 0; l < tex->num_levels; l++)
+            if (tex->levels[l].offset > start && tex->levels[l].offset < end)
+                end = tex->levels[l].offset;
+        p = (v3d_u32 *)((v3d_u8 *)tex->texture_mem.hostptr + start);
+        for (n = (end - start) / 4; n; n--)
+            *p++ = 0x000000ffUL;
+    }
+
+    len = (ULONG)tex->texture_mem.size;
+    CachePreDMA(tex->texture_mem.hostptr, &len, 0);
+
+    if (level > tex->max_level_uploaded)
+        tex->max_level_uploaded = level;
+
+    tex->resident = 1;
+    tex->dirty = 0;
+}
+
 /* A level-0 call, so there is one upload implementation rather than two. */
 void v3d_texture_upload_rgba8(V3DDevice* device, V3DTexture* tex, const void* src, v3d_u32 srcStride)
 {
