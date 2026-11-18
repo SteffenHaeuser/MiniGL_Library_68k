@@ -834,15 +834,20 @@ void GLTexParameteri(GLcontext context, GLenum target, GLenum pname, GLint param
  * alignments accept 1, 2, 4 or 8, and the row length and both skips must not
  * be negative. A rejected value leaves the old one in place.
  *
- * The default arm stays silent on purpose: the pnames this driver does not
- * implement (GL_UNPACK_SWAP_BYTES, GL_UNPACK_LSB_FIRST) are LEGAL GL names,
- * so answering GL_INVALID_ENUM would be wrong.
+ * The default arm stays silent on purpose: the pname this driver does not
+ * implement (GL_UNPACK_LSB_FIRST) is a LEGAL GL name, so answering
+ * GL_INVALID_ENUM would be wrong. GL_UNPACK_SWAP_BYTES is kept for the
+ * multi-byte component types (tex_WideToByte), the only ones it applies to.
  *
  * The pack row length, skips and byte order are stored because GLReadPixels
  * (others.c) packs its result with them, with the same validation as the
  * unpack side. GL_PACK_LSB_FIRST is stored and answered only -- it applies to
  * GL_BITMAP, which this driver never reads.
  */
+/* GL_UNPACK_SWAP_BYTES. One for the library rather than a context field, as
+ * the driver has one context at a time; read only by tex_WideToByte. */
+static GLboolean s_unpack_swap = GL_FALSE;
+
 void GLPixelStorei(GLcontext context, GLenum pname, GLint param)
 {
 	switch(pname)
@@ -889,6 +894,9 @@ void GLPixelStorei(GLcontext context, GLenum pname, GLint param)
 			break;
 		case GL_PACK_LSB_FIRST:
 			context->PackLsbFirst  = (param != 0) ? GL_TRUE : GL_FALSE;
+			break;
+		case GL_UNPACK_SWAP_BYTES:
+			s_unpack_swap = (param != 0) ? GL_TRUE : GL_FALSE;
 			break;
 
 		default:
@@ -1412,6 +1420,135 @@ static void tex_SyncBeforeModify(GLcontext context, V3DTexture *tex)
 	tex->last_draw_frame = 0;
 }
 
+/*
+ * GL 1.1's OTHER COMPONENT TYPES (3.6.4, table 3.5): GL_FLOAT, GL_BYTE,
+ * GL_SHORT, GL_INT and the unsigned 16/32-bit ones. The upload paths read
+ * bytes only, and refused all of these with GL_INVALID_OPERATION (a float
+ * texture stayed undefined, white). They are converted here to the bytes the
+ * byte path expects -- GL's own conversion: floats clamped to [0,1], unsigned
+ * c/(2^b-1), signed (2c+1)/(2^b-1) clamped at 0 -- honouring the unpack state
+ * (row length, skips, and the alignment GL applies only to elements smaller
+ * than it), and the result is uploaded with a tight unpack state.
+ */
+static int tex_IsWideType(GLenum type)
+{
+	return (type == GL_FLOAT || type == GL_BYTE || type == GL_SHORT || type == GL_INT
+	     || type == GL_UNSIGNED_SHORT || type == GL_UNSIGNED_INT) ? 1 : 0;
+}
+
+static int tex_WideTypeSize(GLenum type)
+{
+	if (type == GL_BYTE)
+		return 1;
+	if (type == GL_SHORT || type == GL_UNSIGNED_SHORT)
+		return 2;
+	return 4;
+}
+
+/* Components per pixel of the formats the byte path takes, 0 for any other. */
+static int tex_FormatComponents(GLenum format)
+{
+	switch (format)
+	{
+		case GL_RGBA: case 4:            return 4;
+		case GL_RGB:  case 3:            return 3;
+		case GL_LUMINANCE_ALPHA: case 2: return 2;
+		case GL_LUMINANCE: case 1:       return 1;
+		case GL_ALPHA:                   return 1;
+	}
+	return 0;
+}
+
+static GLubyte tex_WideToByte(const GLubyte *p, GLenum type)
+{
+	GLfloat f;
+	union { GLubyte b[4]; GLuint u; } e;   /* the union aligns it */
+
+	/* GL_UNPACK_SWAP_BYTES: the element's bytes in reverse -- little-endian
+	 * data read on this big-endian host. A one-byte element has no order. */
+	if (s_unpack_swap && type != GL_BYTE)
+	{
+		int n = tex_WideTypeSize(type), i;
+
+		for (i = 0; i < n; i++)
+			e.b[i] = p[n - 1 - i];
+		p = e.b;
+	}
+
+	switch (type)
+	{
+		case GL_FLOAT:          f = *(const GLfloat *)p;                                      break;
+		case GL_BYTE:           f = (2.0f * (GLfloat)*(const GLbyte *)p + 1.0f) / 255.0f;      break;
+		case GL_SHORT:          f = (2.0f * (GLfloat)*(const GLshort *)p + 1.0f) / 65535.0f;   break;
+		case GL_INT:            f = (GLfloat)((2.0 * (double)*(const GLint *)p + 1.0) / 4294967295.0); break;
+		case GL_UNSIGNED_SHORT: f = (GLfloat)*(const GLushort *)p / 65535.0f;                  break;
+		default:                f = (GLfloat)((double)*(const GLuint *)p / 4294967295.0);      break;
+	}
+	if (!(f > 0.0f))          /* also NaN */
+		return 0;
+	if (f >= 1.0f)
+		return 255;
+	return (GLubyte)(f * 255.0f + 0.5f);
+}
+
+/* The client's texels as tightly packed bytes (tex_Alloc'd), or NULL. */
+static GLubyte *tex_WideToBytes(GLcontext context, const GLvoid *pixels, int width, int height,
+                                GLenum format, GLenum type)
+{
+	int     n     = tex_FormatComponents(format);
+	int     sz    = tex_WideTypeSize(type);
+	int     rowLen = (context->CurUnpackRowLength > 0) ? context->CurUnpackRowLength : width;
+	int     align = context->UnpackAlign;
+	ULONG   rowBytes = (ULONG)rowLen * (ULONG)n * (ULONG)sz;
+	GLubyte *out, *d;
+	const GLubyte *src;
+	int     x, y;
+
+	if (sz < align && (rowBytes % (ULONG)align))
+		rowBytes += (ULONG)align - (rowBytes % (ULONG)align);
+
+	out = (GLubyte *)tex_Alloc((ULONG)(width * height * n));
+	if (!out)
+		return NULL;
+
+	src = (const GLubyte *)pixels + (ULONG)context->CurUnpackSkipRows * rowBytes
+	                              + (ULONG)context->CurUnpackSkipPixels * (ULONG)(n * sz);
+	d = out;
+	for (y = 0; y < height; y++)
+	{
+		const GLubyte *sp = src + (ULONG)y * rowBytes;
+
+		for (x = 0; x < width * n; x++)
+		{
+			*d++ = tex_WideToByte(sp, type);
+			sp += sz;
+		}
+	}
+	return out;
+}
+
+typedef struct { GLint rowlen, skippix, skiprows, align; } tex_UnpackSave;
+
+static void tex_TightUnpack(GLcontext context, tex_UnpackSave *sv)
+{
+	sv->rowlen   = context->CurUnpackRowLength;
+	sv->skippix  = context->CurUnpackSkipPixels;
+	sv->skiprows = context->CurUnpackSkipRows;
+	sv->align    = context->UnpackAlign;
+	context->CurUnpackRowLength  = 0;
+	context->CurUnpackSkipPixels = 0;
+	context->CurUnpackSkipRows   = 0;
+	context->UnpackAlign         = 1;
+}
+
+static void tex_RestoreUnpack(GLcontext context, const tex_UnpackSave *sv)
+{
+	context->CurUnpackRowLength  = sv->rowlen;
+	context->CurUnpackSkipPixels = sv->skippix;
+	context->CurUnpackSkipRows   = sv->skiprows;
+	context->UnpackAlign         = sv->align;
+}
+
 void GLTexImage2DNoMIP(GLcontext context, GLenum gltarget, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLint border, GLenum format, GLenum type, const GLvoid *pixels)
 {
 	int current;
@@ -1429,12 +1566,16 @@ void GLTexImage2DNoMIP(GLcontext context, GLenum gltarget, GLint level, GLint in
 
 	/* Both refused before anything is touched. The type check matters most:
 	 * tex_GLFormatToSrcFmt maps GL_RGBA and GL_RGB without looking at `type`,
-	 * so float or short pixels would be uploaded as though they were bytes.
+	 * so any other type would be uploaded as though it were bytes (the wide
+	 * types are converted to bytes first, below).
 	 * The packed 16-bit formats may arrive in `format` instead, which
 	 * tex_GLFormatToSrcFmt accepts either way. */
-	if (type != GL_UNSIGNED_BYTE && type != MGL_UNSIGNED_SHORT_5_6_5 && type != MGL_UNSIGNED_SHORT_4_4_4_4)
+	if (type != GL_UNSIGNED_BYTE && type != MGL_UNSIGNED_SHORT_5_6_5 && type != MGL_UNSIGNED_SHORT_4_4_4_4
+	    && !(tex_IsWideType(type) && tex_FormatComponents(format) != 0))
 	{
-		GLFlagError(context, 1, GL_INVALID_OPERATION);
+		/* GL 1.1: an unknown type, or a type the format cannot take, is
+		 * GL_INVALID_ENUM. */
+		GLFlagError(context, 1, GL_INVALID_ENUM);
 		return;
 	}
 	if (gltarget != GL_TEXTURE_2D) { GLFlagError(context, 1, GL_INVALID_ENUM); return; }
@@ -1449,6 +1590,34 @@ void GLTexImage2DNoMIP(GLcontext context, GLenum gltarget, GLint level, GLint in
 	    height < 0 || height > MGL_MAX_TEXTURE_SIZE)
 	{
 		GLFlagError(context, 1, GL_INVALID_VALUE);
+		return;
+	}
+
+	/* Float, short, int ... texels: converted to bytes and uploaded through
+	 * the byte path below (tex_WideToBytes). NULL pixels need no conversion
+	 * and allocate as bytes would. */
+	if (tex_IsWideType(type))
+	{
+		GLubyte *bytes;
+		tex_UnpackSave sv;
+
+		if (pixels == NULL)
+		{
+			GLTexImage2DNoMIP(context, gltarget, level, internalformat, width, height, border,
+			                  format, GL_UNSIGNED_BYTE, NULL);
+			return;
+		}
+		bytes = tex_WideToBytes(context, pixels, width, height, format, type);
+		if (bytes == NULL)
+		{
+			GLFlagError(context, 1, GL_OUT_OF_MEMORY);
+			return;
+		}
+		tex_TightUnpack(context, &sv);
+		GLTexImage2DNoMIP(context, gltarget, level, internalformat, width, height, border,
+		                  format, GL_UNSIGNED_BYTE, bytes);
+		tex_RestoreUnpack(context, &sv);
+		tex_Free(bytes);
 		return;
 	}
 
@@ -1696,11 +1865,48 @@ void GLTexSubImage2DNoMIP(GLcontext context, GLenum target, GLint level, GLint x
 	if (target != GL_TEXTURE_2D) { GLFlagError(context, 1, GL_INVALID_ENUM); return; }
 
 	/* The type refusal GLTexImage2DNoMIP has: tex_GLFormatToSrcFmt maps
-	 * GL_RGBA and GL_RGB without looking at `type`, so float or short pixels
-	 * would be written into the texture as though they were bytes. */
-	if (type != GL_UNSIGNED_BYTE && type != MGL_UNSIGNED_SHORT_5_6_5 && type != MGL_UNSIGNED_SHORT_4_4_4_4)
+	 * GL_RGBA and GL_RGB without looking at `type`, so any other type would
+	 * be written into the texture as though it were bytes (the wide types are
+	 * converted first, below). */
+	if (type != GL_UNSIGNED_BYTE && type != MGL_UNSIGNED_SHORT_5_6_5 && type != MGL_UNSIGNED_SHORT_4_4_4_4
+	    && !(tex_IsWideType(type) && tex_FormatComponents(format) != 0))
 	{
-		GLFlagError(context, 1, GL_INVALID_OPERATION);
+		GLFlagError(context, 1, GL_INVALID_ENUM);
+		return;
+	}
+
+	/* Float, short, int ... texels: as in GLTexImage2DNoMIP. */
+	if (tex_IsWideType(type))
+	{
+		GLubyte *bytes;
+		tex_UnpackSave sv;
+
+		/* The byte path's own errors, before anything is read: GL 1.1
+		 * 3.8.2 makes a negative size GL_INVALID_VALUE, and a sub-image of
+		 * a name with no texture GL_INVALID_OPERATION. */
+		if (width < 0 || height < 0)
+		{
+			GLFlagError(context, 1, GL_INVALID_VALUE);
+			return;
+		}
+		if (context->textureObjects[current] == NULL)
+		{
+			GLFlagError(context, 1, GL_INVALID_OPERATION);
+			return;
+		}
+		if (pixels == NULL || width == 0 || height == 0)
+			return;
+		bytes = tex_WideToBytes(context, pixels, width, height, format, type);
+		if (bytes == NULL)
+		{
+			GLFlagError(context, 1, GL_OUT_OF_MEMORY);
+			return;
+		}
+		tex_TightUnpack(context, &sv);
+		GLTexSubImage2DNoMIP(context, target, level, xoffset, yoffset, width, height,
+		                     format, GL_UNSIGNED_BYTE, bytes);
+		tex_RestoreUnpack(context, &sv);
+		tex_Free(bytes);
 		return;
 	}
 
