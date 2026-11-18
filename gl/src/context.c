@@ -1331,6 +1331,30 @@ Duh:
 	return GL_FALSE;
 }
 
+/*
+ * The byte order V3D's RGBA8 colour store has to write into this bitmap:
+ * 0 = B,G,R,A (r_b_swap on; PIXFMT_BGRA32), 1 = R,G,B,A (r_b_swap off;
+ * PIXFMT_RGBA32), -1 = neither (ARGB32, ABGR32, 15/16/24-bit, or not a CGX
+ * bitmap). The store as used here can swap R and B but not move alpha to the
+ * front, so the alpha-first layouts keep the B,G,R,A store they always had.
+ */
+/* r_b_swap for the colour buffer's tile stores and loads (TargetRGBA). */
+#define MGLV3D_RBSWAP(context) ((context)->TargetRGBA ? FALSE : TRUE)
+
+static int vid_TargetOrder(struct BitMap *bm)
+{
+	ULONG fmt;
+
+	if (!GetCyberMapAttr(bm, CYBRMATTR_ISCYBERGFX))
+		return -1;
+	fmt = GetCyberMapAttr(bm, CYBRMATTR_PIXFMT);
+	if (fmt == PIXFMT_BGRA32)
+		return 0;
+	if (fmt == PIXFMT_RGBA32)
+		return 1;
+	return -1;
+}
+
 static void vid_CloseWindow(GLcontext context)
 {
 	D(("vid_CloseWindow: entry, bitmapLock=%lx\n", (ULONG)context->bitmapLock));
@@ -1418,6 +1442,10 @@ static GLboolean vid_OpenWindow(GLcontext context, int w, int h)
 		context->v3dWindow->RPort->BitMap);
 	if (!context->v3dBitMap) goto Duh;
 
+	/* An RGBA32 screen's friend bitmap is R,G,B,A: store without the swap.
+	 * Anything else keeps the B,G,R,A store it always had. */
+	context->TargetRGBA = (vid_TargetOrder(context->v3dBitMap) == 1) ? GL_TRUE : GL_FALSE;
+
 	context->v3dRastPort = malloc(sizeof(struct RastPort));
 	if (!context->v3dRastPort)
 	{
@@ -1495,6 +1523,10 @@ static GLboolean vid_AdoptWindow(GLcontext context, struct Window *window, int w
 	context->v3dBitMap = AllocBitMap((ULONG)w, (ULONG)h, 32, BMF_MINPLANES|BMF_DISPLAYABLE,
 		window->RPort->BitMap);
 	if (!context->v3dBitMap) goto Duh;
+
+	/* An RGBA32 screen's friend bitmap is R,G,B,A: store without the swap.
+	 * Anything else keeps the B,G,R,A store it always had. */
+	context->TargetRGBA = (vid_TargetOrder(context->v3dBitMap) == 1) ? GL_TRUE : GL_FALSE;
 
 	context->v3dRastPort = malloc(sizeof(struct RastPort));
 	if (!context->v3dRastPort)
@@ -1608,6 +1640,22 @@ static GLboolean vid_AdoptBitMap(GLcontext context, struct BitMap *bitmap, int w
 			       "       got %lu bytes per row for a width of %d)\n",
 			       (unsigned long)context->bprow, w));
 			goto Duh;
+		}
+
+		/* AND IN THE BITMAP'S OWN ORDER WHERE THE STORE CAN WRITE IT. The
+		 * colour store wrote B,G,R,A into every bitmap, so an R8G8B8A8 one came
+		 * out with red and blue swapped; R,G,B,A is the same store without
+		 * r_b_swap. The alpha-first layouts (A8R8G8B8, A8B8G8R8) have no store
+		 * order here and keep the B,G,R,A they always got -- wrong colours, as
+		 * before, but a context: refusing it would hand a program that never
+		 * checked the result a NULL context, and a friend bitmap of the
+		 * Workbench is alpha-first whenever the Workbench is. */
+		{
+			int order = vid_TargetOrder(context->v3dBitMap);
+
+			if (order < 0)
+				E(("Warning: the supplied bitmap is neither B8G8R8A8 nor R8G8B8A8; drawn as B8G8R8A8\n"));
+			context->TargetRGBA = (order == 1) ? GL_TRUE : GL_FALSE;
 		}
 	}
 
@@ -3021,7 +3069,7 @@ static v3d_wait_result gl_FramePresent(GLcontext context)
 		{
 			LoadTileBufferGeneral(backend, v3d_RENDER_TARGET_0, V3D_MEMORY_FORMAT_RASTER, FALSE,
 			                       V3D_DECIMATE_MODE_SAMPLE_0, V3D_OUTPUT_IMAGE_FORMAT_RGBA8,
-			                       FALSE, FALSE, TRUE, backend->scratch_stride, 0, (ULONG)backend->scratch_color_mem.hostptr);
+			                       FALSE, FALSE, MGLV3D_RBSWAP(context), backend->scratch_stride, 0, (ULONG)backend->scratch_color_mem.hostptr);
 			backend->has_scratch_color = FALSE;
 		}
 		else
@@ -3046,7 +3094,7 @@ static v3d_wait_result gl_FramePresent(GLcontext context)
 
 			LoadTileBufferGeneral(backend, v3d_RENDER_TARGET_0, V3D_MEMORY_FORMAT_RASTER, FALSE,
 			                       V3D_DECIMATE_MODE_SAMPLE_0, V3D_OUTPUT_IMAGE_FORMAT_RGBA8,
-			                       FALSE, FALSE, TRUE, loadStride, 0, loadBase);
+			                       FALSE, FALSE, MGLV3D_RBSWAP(context), loadStride, 0, loadBase);
 		}
 	}
 	if (!clearDepth)
@@ -3087,7 +3135,7 @@ static v3d_wait_result gl_FramePresent(GLcontext context)
 	{
 		StoreTileBufferGeneral(backend, v3d_RENDER_TARGET_0, V3D_MEMORY_FORMAT_RASTER, FALSE,
 		                        V3D_DITHER_MODE_NONE, V3D_DECIMATE_MODE_SAMPLE_0, V3D_OUTPUT_IMAGE_FORMAT_RGBA8,
-		                        FALSE, FALSE, TRUE, backend->scratch_stride, 0, (ULONG)backend->scratch_color_mem.hostptr);
+		                        FALSE, FALSE, MGLV3D_RBSWAP(context), backend->scratch_stride, 0, (ULONG)backend->scratch_color_mem.hostptr);
 		/* has_scratch_color is NOT set here -- the CL buffer overflow check
 		 * further down can still drop this whole frame before it's ever
 		 * actually submitted to the GPU, in which case scratch_color_mem
@@ -3108,7 +3156,7 @@ static v3d_wait_result gl_FramePresent(GLcontext context)
 		StoreTileBufferGeneral(backend, v3d_RENDER_TARGET_0, V3D_MEMORY_FORMAT_RASTER, FALSE,
 		                        context->Dither_State ? V3D_DITHER_MODE_RGBA : V3D_DITHER_MODE_NONE,
 		                        V3D_DECIMATE_MODE_SAMPLE_0, V3D_OUTPUT_IMAGE_FORMAT_RGBA8,
-		                        FALSE, FALSE, TRUE, context->bprow, 0, context->vmembase);
+		                        FALSE, FALSE, MGLV3D_RBSWAP(context), context->bprow, 0, context->vmembase);
 	}
 
 	/* Skip the depth store when nothing can read it back. It exists only to
