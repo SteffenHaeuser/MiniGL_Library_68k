@@ -1776,6 +1776,11 @@ int mglv3d_direct_shape(GLcontext context)
 	if (context->Lighting_State)
 		return 0;
 
+	/* glPolygonMode GL_LINE/GL_POINT: d_DrawWireframeLocked builds its edges
+	 * from the GATHERED vertex buffer, which this path never fills. */
+	if (WIREFRAME_WANTED(context))
+		return 0;
+
 	/* bound_tex, including the incomplete-texture rule: glBindTexture creates
 	 * the object on first bind, so one can exist with no level 0 (GL 1.1
 	 * 3.8.8) and GL does not texture from it. */
@@ -5732,11 +5737,16 @@ static void d_DrawWireframeLocked(GLcontext context, int nidx, GLenum type,
 	v_EnsureTransformState(context);
 	d_FrameBegin(context);
 
+	/* `first` is the VERTEX number gathered into slot 0 (the emitter rebases
+	 * every index by it), not a position in the index array: the triangles are
+	 * indices[0..nidx), and slot = index - first. Reading position first + i
+	 * and using the raw index as a slot was right only for a lock from 0 -- with
+	 * any other first it read past the caller's array and joined wrong slots. */
 	for (i = 0; i + 2 < nidx; i += 3)
 	{
-		int a = d_WireIndexAt(type, indices, first + i);
-		int b = d_WireIndexAt(type, indices, first + i + 1);
-		int c = d_WireIndexAt(type, indices, first + i + 2);
+		int a = d_WireIndexAt(type, indices, i) - first;
+		int b = d_WireIndexAt(type, indices, i + 1) - first;
+		int c = d_WireIndexAt(type, indices, i + 2) - first;
 
 		if (d_WireCulled(context, a, b, c))
 			continue;
