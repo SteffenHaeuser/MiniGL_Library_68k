@@ -551,6 +551,15 @@ static GLenum mgl_BlendEquationToGL(v3d_u32 mode)
 	}
 }
 
+/* dlist.c: the list being compiled and its mode, for glGet. */
+extern GLuint dl_CompilingList(void);
+extern GLenum dl_CompilingMode(void);
+
+/* GL_MAX_LIST_NESTING, which gl.h does not name. */
+#ifndef MGL_MAX_LIST_NESTING
+#define MGL_MAX_LIST_NESTING 0x0B31
+#endif
+
 /* Returns how many values were written into v, 0 if this driver cannot
  * answer the name. v must hold MGL_QUERY_MAX floats. */
 static int mgl_QueryState(GLcontext context, GLenum pname, GLfloat *v)
@@ -575,6 +584,13 @@ static int mgl_QueryState(GLcontext context, GLenum pname, GLfloat *v)
 		case GL_SHARED_TEXTURE_PALETTE_EXT:
 			v[0] = (GLfloat)context->SharedTexturePalette_State;
 			return 1;
+		/* Display lists (dlist.c). GL 1.1 lists all four as glGet names, and
+		 * a client asking set GL_INVALID_ENUM. GL_LIST_BASE is 0: there is no
+		 * glListBase here. GL_MAX_LIST_NESTING is GL's own minimum. */
+		case GL_LIST_INDEX:          v[0] = (GLfloat)dl_CompilingList();                 return 1;
+		case GL_LIST_MODE:           v[0] = (GLfloat)dl_CompilingMode();                 return 1;
+		case GL_LIST_BASE:           v[0] = 0.0f;                                         return 1;
+		case MGL_MAX_LIST_NESTING:   v[0] = 64.0f;                                        return 1;
 		case GL_TEXTURE_GEN_S:       v[0] = (GLfloat)context->TextureGenS_State;         return 1;
 		case GL_TEXTURE_GEN_T:       v[0] = (GLfloat)context->TextureGenT_State;         return 1;
 		case GL_TEXTURE_2D:
