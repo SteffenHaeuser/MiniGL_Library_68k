@@ -46,19 +46,22 @@ typedef struct V3DAssembledShader {
  *
  * ADDING A VARIANT REQUIRES THESE EDITS IN LOCKSTEP:
  *   1. the new enum entry.
- *   2. V3D_MAX_SHADER_VARIANTS below (it sizes v3d_shader_variants[]).
+ *   2. nothing for V3D_MAX_SHADER_VARIANTS: it is the enum's last entry and
+ *      counts the ones above it (it sizes v3d_shader_variants[]).
  *   3. nothing, for the allocation. gl_EnsureShaders sums the variants'
  *      real sizes and allocates exactly that, so the buffer grows with the
  *      new variant on its own. No literal total needs bumping.
  *   4. g_shader_variant[] in draw.c, which maps a code slot to the variant
- *      that fills it. It is sized by V3D_MAX_SHADER_VARIANTS, so a missing
- *      entry leaves a zero there and slot 0's shader gets uploaded twice.
+ *      that fills it. It is unsized, and a compile-time check there demands
+ *      exactly one entry per variant; from the byte-swap pair on, slot n
+ *      must hold variant n (V3D_SLOT; gl_EnsureShaders checks it once).
  *      gl_EnsureShaders itself needs nothing: it loops over that table,
  *      summing the real sizes to lay out and upload every slot.
  *   5. the v3d_assemble_one_shader call in v3d_assemble_builtin_shaders
  *      (v3d_assembler.c) that fills the entry -- without it the entry
  *      stays all-zero.
- * Nothing enforces any of this at compile time; it is maintained by hand.
+ * Only step 4's entry count is enforced at compile time; the rest is
+ * maintained by hand.
  *
  * THERE IS NO SLOT STRIDE. The shaders are packed end to end and each one's
  * byte offset is recorded in draw.c's g_shader_offset, so a long shader cannot
@@ -439,7 +442,15 @@ enum {
     V3D_SHADER_VARIANT_VERTEX_BESWAP,
     V3D_SHADER_VARIANT_COORDINATE_BESWAP,
 
-    V3D_MAX_SHADER_VARIANTS = 97
+    /* GL_ADD on texture unit 1 (EXT_texture_env_add), without and with fog.
+     * Appended for the same reason as the byteswap pair: no existing index
+     * moves. */
+    V3D_SHADER_VARIANT_FRAGMENT_MULTITEXTURE_ADD,
+    V3D_SHADER_VARIANT_FRAGMENT_MULTITEXTURE_ADD_FOG,
+
+    /* Counts the entries above: no literal to keep in step, so two appends
+     * merged from different changes cannot leave it short. */
+    V3D_MAX_SHADER_VARIANTS
 };
 
 /*

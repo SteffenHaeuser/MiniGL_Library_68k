@@ -819,9 +819,10 @@ mgl.lib/MGLDrawMultitexBuffer
 		deferral buffer purely to honour a call-order convention.
 		
 		A TexEnv other than the three named above is REFUSED with GL_INVALID_ENUM
-		and nothing is changed, not even the blend function. draw.c maps anything
-		that is not DECAL or REPLACE to MODULATE. The blend factors are not
-		checked here because glBlendFunc already raises GL_INVALID_ENUM for both.
+		and nothing is changed, not even the blend function. A unit-1 GL_ADD set
+		through glTexEnvi is drawn as an add (see glTexEnvi), and its GL_BLEND as
+		MODULATE. The blend factors are not checked here because glBlendFunc
+		already raises GL_INVALID_ENUM for both.
 		
 		No texture need be bound to unit 1. The environment is per UNIT
 		(GL 1.1 3.8.9), held in the context rather than on the texture
@@ -3784,8 +3785,9 @@ mgl.lib/glGetString
 
 		GL_EXTENSIONS lists GL_MGL_ARB_multitexture,
 		GL_EXT_compiled_vertex_array, GL_MGL_packed_pixels,
-		GL_EXT_color_table, GL_EXT_paletted_texture and
-		GL_EXT_shared_texture_palette. THE MGL_ PREFIXES ARE DELIBERATE and
+		GL_EXT_color_table, GL_EXT_paletted_texture,
+		GL_EXT_shared_texture_palette and GL_EXT_texture_env_add (see
+		glTexEnvi for where GL_ADD is drawn). THE MGL_ PREFIXES ARE DELIBERATE and
 		must stay: "GL_MGL_ARB_multitexture" contains
 		"GL_ARB_multitexture" as a substring, so strstr-based detection still
 		finds it, while an exact-match test does not.
@@ -4995,19 +4997,27 @@ mgl.lib/glTexEnvi
 		clamps. An RGB internal format has its alpha forced to 1 at upload, so the
 		Av rule above also gives GL's Av = Ap for that format with no second shader.
 
-		GL_BLEND AND GL_ADD REACH TWO SHAPES: flat textured and smooth textured.
+		GL_BLEND AND GL_ADD ON UNIT 0 REACH TWO SHAPES: flat and smooth textured.
 		A fogged, alpha-tested, lit, multitextured or point-smooth draw dispatches
-		into its own fragment-shader family, none of which has a GL_BLEND or GL_ADD
-		member, so such a draw renders GL_MODULATE and the first one in a run prints
-		a line on the serial console naming what excluded it.
+		into its own fragment-shader family, none of which has a unit-0 GL_BLEND
+		or GL_ADD member, so such a draw renders GL_MODULATE and the first one in a
+		run prints a line on the serial console naming what excluded it.
 
 		GL_BLEND is not a framebuffer blend. All three of its operands are
 		fragment-side, so it composes with glBlendFunc rather than competing with
 		it; see glBlendFunc.
 
-		UNIT 1 TAKES ONLY GL_MODULATE, GL_DECAL and GL_REPLACE, whichever mode is
-		set here -- its combine is a separate three-way dispatch; see
-		mglDrawMultitexBuffer.
+		UNIT 1 COMBINES GL_MODULATE, GL_DECAL, GL_REPLACE and GL_ADD; GL_BLEND set
+		there is drawn GL_MODULATE. Its combine is a separate dispatch -- see
+		mglDrawMultitexBuffer -- and its GL_ADD is the rule above with unit 0's
+		result as Cp, fogged or not, but NOT under lighting: a lit draw keeps its
+		lighting and is combined GL_MODULATE instead.
+
+		AN ALPHA-ONLY TEXTURE UNDER GL_ADD IS DRAWN GL_MODULATE, on either unit,
+		which is GL's own result: GL_ALPHA texels are stored as (1,1,1,As), so the
+		multiply gives Cv = Cp, Av = Ap * As, GL_ADD's rule for an alpha texture,
+		where the add would saturate to white. A texture is alpha-only when its
+		level 0 came from GL_ALPHA data or has an alpha-only internalformat.
 
 		THE MODE IS PER TEXTURE UNIT, as GL 1.1 3.8.9 requires, so binding a
 		different texture does not change it. glActiveTextureARB selects which
