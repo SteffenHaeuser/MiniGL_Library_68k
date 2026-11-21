@@ -78,6 +78,147 @@ extern void mglChooseWindowMode(GLboolean flag);
 extern const APTR LibVectors[];
 extern const MGLDispatchTable MiniGLDispatchTable;
 
+/*
+ * WHOSE THE ONE CONTEXT IS.
+ *
+ * The library has one current context for every client: the dispatch table's
+ * currentContext points at the backend's global mini_CurrentContext, and the
+ * SDK's inline calls pass *currentContext to every function. LibClose cleared
+ * that pointer on EVERY close, so any program merely opening and closing the
+ * library (Herald asking which library is installed) left the running game to
+ * call through NULL.
+ *
+ * The shell now records the context it handed out and the task that made it
+ * (ctx_made, ctx_owner), and per task how often it has the library open
+ * (opener/opens). LibClose clears the pointer only at the owner's LAST close
+ * (a client that exits without mglDeleteContext) or when nobody has the
+ * library open any more.
+ *
+ * Nothing is refused: creates and deletes reach the backend exactly as
+ * before, from any task, and a later create simply becomes the record. (A
+ * second program's create still replaces the first one's context, as it
+ * always did -- refusing it takes more than a record, since an owner that
+ * died without closing the library would lock every later program out.) The
+ * record is two words, set under Forbid; the backend calls run outside it.
+ */
+static GLcontext ctx_made = (GLcontext)0;
+static struct Task *ctx_owner = 0;
+
+#define OPENERS 32
+static struct Task *opener[OPENERS];
+static UWORD opens[OPENERS];
+
+#ifdef PISTORM3D
+/* After a backend call that made a context (directly or inside GLUT), record
+ * it as the calling task's. */
+static void NoteMade(GLcontext made)
+{
+    if (made) {
+        Forbid();
+        ctx_made = made;
+        ctx_owner = FindTask(NULL);
+        Permit();
+    }
+}
+
+/* After a call that may have deleted the context inside the backend (GLUT's
+ * game-mode exit and main-loop cleanup clear the pointer themselves). */
+static void NoteGoneIfCleared(void)
+{
+    Forbid();
+    if (mini_CurrentContext == (GLcontext)0) {
+        ctx_made = (GLcontext)0;
+        ctx_owner = 0;
+    }
+    Permit();
+}
+
+/* The wrappers the PiStorm3D dispatch table points at in place of the
+ * backend's context makers and its delete. */
+extern void *MGLCreateContext(int offx, int offy, int w, int h);
+extern void *MGLCreateContextFromID(GLint ID, GLint *w, GLint *h);
+extern void *MGLCreateContextFromWindow(struct Window *window);
+extern void *MGLCreateContextFromBitMap(struct BitMap *bitmap);
+extern void MGLDeleteContext(GLcontext context);
+extern int GLUTCreateWindow(const char *title);
+extern int GLUTEnterGameMode(void);
+extern void GLUTLeaveGameMode(void);
+extern void GLUTMainLoop(void);
+
+void *Shell_MGLCreateContext(int offx, int offy, int w, int h)
+{
+    void *c = MGLCreateContext(offx, offy, w, h);
+
+    NoteMade((GLcontext)c);
+    return c;
+}
+
+void *Shell_MGLCreateContextFromID(GLint ID, GLint *w, GLint *h)
+{
+    void *c = MGLCreateContextFromID(ID, w, h);
+
+    NoteMade((GLcontext)c);
+    return c;
+}
+
+void *Shell_MGLCreateContextFromWindow(struct Window *window)
+{
+    void *c = MGLCreateContextFromWindow(window);
+
+    NoteMade((GLcontext)c);
+    return c;
+}
+
+void *Shell_MGLCreateContextFromBitMap(struct BitMap *bitmap)
+{
+    void *c = MGLCreateContextFromBitMap(bitmap);
+
+    NoteMade((GLcontext)c);
+    return c;
+}
+
+void Shell_MGLDeleteContext(GLcontext context)
+{
+    MGLDeleteContext(context);
+    Forbid();
+    if (context != (GLcontext)0 && context == ctx_made) {
+        ctx_made = (GLcontext)0;
+        ctx_owner = 0;
+    }
+    Permit();
+}
+
+int Shell_GLUTCreateWindow(const char *title)
+{
+    int r = GLUTCreateWindow(title);
+
+    if (r)
+        NoteMade(mini_CurrentContext);
+    return r;
+}
+
+int Shell_GLUTEnterGameMode(void)
+{
+    int r = GLUTEnterGameMode();
+
+    if (r)
+        NoteMade(mini_CurrentContext);
+    return r;
+}
+
+void Shell_GLUTLeaveGameMode(void)
+{
+    GLUTLeaveGameMode();
+    NoteGoneIfCleared();
+}
+
+void Shell_GLUTMainLoop(void)
+{
+    GLUTMainLoop();
+    NoteGoneIfCleared();
+}
+#endif
+
 static const MGLDispatchTable *LibGetDispatchTable(void)
 {
     return &MiniGLDispatchTable;
@@ -154,6 +295,26 @@ static struct MiniGLLibrary *LibOpen(
         mglChooseWindowMode(GL_FALSE);
 #endif
 
+    /* Per-task opens (LibOpen and LibClose run under Forbid). A task beyond
+     * the table is not counted, so its first close counts as its last. */
+    {
+        struct Task *me = FindTask(NULL);
+        ULONG i, free_slot = OPENERS;
+
+        for (i = 0; i < OPENERS; i++) {
+            if (opener[i] == me)
+                break;
+            if (opener[i] == 0 && free_slot == OPENERS)
+                free_slot = i;
+        }
+        if (i == OPENERS)
+            i = free_slot;
+        if (i < OPENERS) {
+            opener[i] = me;
+            opens[i]++;
+        }
+    }
+
     base->lib.lib_OpenCnt++;
     base->lib.lib_Flags &= (UBYTE)~LIBF_DELEXP;
 
@@ -165,14 +326,40 @@ static BPTR LibClose(
 {
     BPTR seg = 0;
 
+    struct Task *me = FindTask(NULL);
+    BOOL last = TRUE;
+    ULONG i;
+
     if (base->lib.lib_OpenCnt)
         base->lib.lib_OpenCnt--;
 
+    for (i = 0; i < OPENERS; i++) {
+        if (opener[i] == me) {
+            if (opens[i] > 1) {
+                opens[i]--;
+                last = FALSE;
+            } else {
+                opens[i] = 0;
+                opener[i] = 0;
+            }
+            break;
+        }
+    }
+
     /*
-     * Single-current-context library:
-     * do not retain a stale backend context.
+     * Single-current-context library: do not retain a stale backend
+     * context -- but only the OWNER's last close makes it stale (a client
+     * that exits without mglDeleteContext; the context itself is not freed
+     * here, under Forbid). Any other client closing, a library probe
+     * included, leaves the owner's pointer alone. With nobody left, the
+     * pointer goes whoever made it. (LibClose runs under Forbid, which is
+     * what the record's own updates take.)
      */
-    mini_CurrentContext = (GLcontext)0;
+    if ((last && ctx_owner == me) || base->lib.lib_OpenCnt == 0) {
+        mini_CurrentContext = (GLcontext)0;
+        ctx_made = (GLcontext)0;
+        ctx_owner = 0;
+    }
 
     if (!base->lib.lib_OpenCnt &&
         (base->lib.lib_Flags & LIBF_DELEXP))
