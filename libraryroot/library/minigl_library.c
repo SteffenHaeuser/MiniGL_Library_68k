@@ -246,6 +246,15 @@ static struct MiniGLLibrary *LibInit(
 
     base->segList = seglist;
     InitSemaphore(&base->lock);
+#ifdef PISTORM3D
+    /* LibOpen runs MGLInit once and LibExpunge MGLTerm: nothing inside the
+     * backend may terminate for the library (GLUT's teardown, glut.c). */
+    {
+        extern GLboolean mglv3d_SharedLibrary;
+
+        mglv3d_SharedLibrary = GL_TRUE;
+    }
+#endif
 
     DOSBase = (struct DosLibrary *)OpenLibrary("dos.library", 37);
     if (!DOSBase)
