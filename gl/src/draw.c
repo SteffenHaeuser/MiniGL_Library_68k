@@ -648,7 +648,7 @@ void FreeMtex(void)
  * The selectors below pick a shader by this index, so the address is one
  * table read and no shift.
  */
-static const UBYTE g_shader_variant[V3D_MAX_SHADER_VARIANTS] =
+static const UBYTE g_shader_variant[] =
 {
 	V3D_SHADER_VARIANT_VERTEX_TEXTURED,                        /*   0 */
 	V3D_SHADER_VARIANT_COORDINATE_TEXTURED,                    /*   1 */
@@ -747,7 +747,24 @@ static const UBYTE g_shader_variant[V3D_MAX_SHADER_VARIANTS] =
 	V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_SMOOTH_ENVBLEND,         /*  94 */
 	V3D_SHADER_VARIANT_VERTEX_BESWAP,                             /*  95 */
 	V3D_SHADER_VARIANT_COORDINATE_BESWAP,                         /*  96 */
+	V3D_SHADER_VARIANT_FRAGMENT_MULTITEXTURE_ADD,                 /*  97 */
+	V3D_SHADER_VARIANT_FRAGMENT_MULTITEXTURE_ADD_FOG,             /*  98 */
+	V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_COLORMOD_ENVDECAL,       /*  99 */
+	V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_SMOOTH_ENVDECAL,         /* 100 */
 };
+
+/* EXACTLY ONE ENTRY PER VARIANT, checked by the compiler: a table one short
+ * would leave a zero (slot 0's shader uploaded twice and selected in its
+ * place), one long would write past g_shader_offset. An array of negative
+ * size is the C89 way to stop the build on a false condition. */
+typedef char g_shader_variant_count_check[(sizeof(g_shader_variant) == V3D_MAX_SHADER_VARIANTS) ? 1 : -1];
+
+/* FROM THE BYTE-SWAP PAIR ON, SLOT n HOLDS VARIANT n (only slots 3..8 are
+ * permuted), so the selectors name the appended shaders by their enum value
+ * instead of a slot number: a number written for one order of appends points
+ * at another shader once a second append lands first, a name cannot.
+ * gl_EnsureShaders checks the correspondence once, before anything uses it. */
+#define V3D_SLOT(variant) (variant)
 
 static ULONG g_shader_offset[V3D_MAX_SHADER_VARIANTS];   /* byte offset of each shader */
 
@@ -767,6 +784,15 @@ static int gl_EnsureShaders(GLcontext context)
 		D(("gl_EnsureShaders: v3d_assemble_builtin_shaders failed\n"));
 		return -1;
 	}
+
+	/* See V3D_SLOT: a table whose appended entries are out of enum order
+	 * would select wrong shaders everywhere; refuse it here, once. */
+	for (i = V3D_SHADER_VARIANT_VERTEX_BESWAP; i < V3D_MAX_SHADER_VARIANTS; i++)
+		if (g_shader_variant[i] != i)
+		{
+			E(("gl_EnsureShaders: shader slot %ld does not hold variant %ld\n", (LONG)i, (LONG)i));
+			return -1;
+		}
 
 	/*
 	 * THE LAYOUT IS COMPUTED, NOT LITERAL. The shaders are laid end to end and
@@ -2563,6 +2589,7 @@ static void gl_EmitPrimitiveV3DEx(GLcontext context, int* indices, int count, UB
 	GLboolean replace_white;
 	GLboolean env_add;
 	GLboolean env_blend;
+	GLboolean env_decal;
 	GLboolean clipspace_combined;
 	GLboolean clipspace_multitextured;
 	GLboolean lit;
@@ -2689,7 +2716,7 @@ static void gl_EmitPrimitiveV3DEx(GLcontext context, int* indices, int count, UB
 	 * texenv_mode instead would make the unit's combine change with every
 	 * bind, which GL 1.1 3.8.9 forbids.
 	 *
-	 * A multitextured draw always takes the plain MODULATE/DECAL/REPLACE
+	 * A multitextured draw always takes the plain MODULATE/DECAL/REPLACE/ADD
 	 * combine shader. There is no software-blend counterpart reading the tile
 	 * buffer via `ldtlb` and blending in the shader: the fixed-function
 	 * hardware blend (`be`, gl_EmitCullBlendState) is the single source of
@@ -2710,6 +2737,15 @@ static void gl_EmitPrimitiveV3DEx(GLcontext context, int* indices, int count, UB
 				multitex_env = 1;
 			else if (context->TexEnv[1] == GL_REPLACE)
 				multitex_env = 2;
+			/* GL_ADD on unit 1: C = C0 + C1. Not under lighting -- the lit
+			 * multitexture shaders have no GL_ADD twin, and a lit draw keeps
+			 * its lighting (as MODULATE, as before) rather than lose it --
+			 * and not for an alpha-only texture, whose white texels would
+			 * saturate where GL_MODULATE gives GL's own answer (see
+			 * V3DTexture.alpha_only). */
+			else if (context->TexEnv[1] == GL_ADD && !context->Lighting_State
+			         && !bound_tex2->alpha_only)
+				multitex_env = 3;
 		}
 	}
 
@@ -3084,24 +3120,43 @@ static void gl_EmitPrimitiveV3DEx(GLcontext context, int* indices, int count, UB
 	 * read. Per-draw dispatch terms are measurable fps on this renderer, and
 	 * every draw in every game arrives here with GL_MODULATE.
 	 *
-	 * GL_REPLACE and GL_DECAL need no shader: white as the primary colour makes
-	 * the modulate the textured shaders already compute into the identity.
-	 * GL_ADD and GL_BLEND are different arithmetic and have their own, for the
-	 * two base shapes only -- `combined` and the terminal flat-textured case.
-	 * Fog, alpha test, lighting, smooth points and multitexture each dispatch
-	 * into a family with no GL_ADD or GL_BLEND member, so such a draw renders
-	 * GL_MODULATE and says so once per run. */
+	 * GL_REPLACE needs no shader, nor GL_DECAL with a texture without alpha:
+	 * white as the primary colour makes the modulate the textured shaders
+	 * already compute into the identity. GL_ADD, GL_BLEND and GL_DECAL with
+	 * alpha are different arithmetic and have their own, for the two base
+	 * shapes only -- `combined` and the terminal flat-textured case. Fog, alpha
+	 * test, lighting, smooth points and multitexture each dispatch into a
+	 * family with none of those, so such a draw renders GL_ADD and GL_BLEND as
+	 * GL_MODULATE, saying so once per run, and GL_DECAL as GL_REPLACE. */
 	replace_white = GL_FALSE;
 	env_add       = GL_FALSE;
 	env_blend     = GL_FALSE;
+	env_decal     = GL_FALSE;
 	if (bound_tex)
 	{
 		GLenum e0 = context->TexEnv[0];
 
 		switch (e0)
 		{
-			case GL_REPLACE:
 			case GL_DECAL:
+				/* DECAL is REPLACE only for a texture without alpha. With
+				 * alpha it blends the texel over the fragment colour by the
+				 * texel's alpha (GL 1.1 table 3.11), and drawing it as
+				 * REPLACE put the texel's colour everywhere -- a clear texel
+				 * included. Its own shaders (the ENVDECAL pair) for the two
+				 * base shapes, as GL_ADD; anything else stays on the old
+				 * path. Formats for which GL leaves DECAL undefined
+				 * (LUMINANCE, LUMINANCE_ALPHA, ALPHA) take this blend too. */
+				if (!bound_tex->no_alpha && !fog && !alphatest && !smooth_alphatest
+				    && !lit && !smooth_point && !multitextured)
+				{
+					env_decal = GL_TRUE;
+					break;
+				}
+				replace_white = GL_TRUE;
+				break;
+
+			case GL_REPLACE:
 				replace_white = GL_TRUE;
 				break;
 
@@ -3110,7 +3165,10 @@ static void gl_EmitPrimitiveV3DEx(GLcontext context, int* indices, int count, UB
 				if (!fog && !alphatest && !smooth_alphatest && !lit
 				    && !smooth_point && !multitextured)
 				{
-					if (e0 == GL_ADD) env_add   = GL_TRUE;
+					/* An alpha-only texture stays GL_MODULATE under GL_ADD:
+					 * its white texels would saturate, MODULATE gives GL's
+					 * C = Cf (V3DTexture.alpha_only). */
+					if (e0 == GL_ADD) env_add   = bound_tex->alpha_only ? GL_FALSE : GL_TRUE;
 					else              env_blend = GL_TRUE;
 				}
 				else if (!s_texenv_excl_said)
@@ -4583,8 +4641,8 @@ static void gl_EmitPrimitiveV3DEx(GLcontext context, int* indices, int count, UB
 	beswap = direct && (g_mglv3d_beswap != 0) && (vex_code_offset == 0);
 	if (beswap)
 		vex_code_offset = 95;
-	/* multitextured's own frag_code_offset is a 3-way dispatch on multitex_env,
-	 * which selects the combine mode. */
+	/* multitextured's own frag_code_offset is a 4-way dispatch on multitex_env,
+	 * which selects the combine mode (MODULATE, DECAL, REPLACE, ADD). */
 	/* SMOOTH FOG ARMS FIRST. smooth_alphatest and combined are the first two
 	 * shape arms of the chain below, so a fogged smooth draw would be
 	 * swallowed by them and lose its fog. Both of those require textured, so
@@ -4643,8 +4701,9 @@ static void gl_EmitPrimitiveV3DEx(GLcontext context, int* indices, int count, UB
 	/* THE ENVIRONMENT ARM, ahead of everything: 93/94 for a combined draw and
 	 * 91/92 for the flat one. False for every draw in every game, so the chain
 	 * below is reached through a single comparison. */
-	frag_code_offset = (env_add || env_blend)
-	                   ? (combined ? (env_add ? 93 : 94) : (env_add ? 91 : 92)) :
+	frag_code_offset = (env_add || env_blend || env_decal)
+	                   ? (combined ? (env_add ? 93 : (env_decal ? V3D_SLOT(V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_SMOOTH_ENVDECAL) : 94))
+	                               : (env_add ? 91 : (env_decal ? V3D_SLOT(V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_COLORMOD_ENVDECAL) : 92))) :
 	                   lit ? (multitextured ? 86 :
 	                          smooth_point ? (textured ? 69 : 67) :
 	                          lit_alphatest ? lit_alphatest_code_offset :
@@ -4667,9 +4726,9 @@ static void gl_EmitPrimitiveV3DEx(GLcontext context, int* indices, int count, UB
 	                     * the fog is silently dropped. Only the non-blending env
 	                     * modes reach it. */
 	                    ((fog && multitextured) ?
-	                        (multitex_env == 1 ? 62 : (multitex_env == 2 ? 63 : 61)) :
+	                        (multitex_env == 1 ? 62 : (multitex_env == 2 ? 63 : (multitex_env == 3 ? V3D_SLOT(V3D_SHADER_VARIANT_FRAGMENT_MULTITEXTURE_ADD_FOG) : 61))) :
 	                    (multitextured ?
-	                        (multitex_env == 1 ? 16 : (multitex_env == 2 ? 17 : 12)) :
+	                        (multitex_env == 1 ? 16 : (multitex_env == 2 ? 17 : (multitex_env == 3 ? V3D_SLOT(V3D_SHADER_VARIANT_FRAGMENT_MULTITEXTURE_ADD) : 12))) :
 	                    /* Combined arm FIRST: it must be tested ahead of both
 	                     * single-feature arms, or the `alphatest` arm below would
 	                     * swallow the case and drop the fog. fog_alphatest_code_offset

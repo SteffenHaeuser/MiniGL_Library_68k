@@ -2220,6 +2220,45 @@ static const char* g_fragment_shader_textured_colormod_envadd_assembly[] = {
 
 
 /*
+ * TEXTURED, FLAT, GL_DECAL (a texture with alpha). The envadd shader above with
+ * GL 1.1's DECAL combine: Cv = Cf + At * (Ct - Cf), Av = Af -- the fragment
+ * colour where the texel is clear, the texel where it is opaque. Consumes the
+ * same four colour uniforms in the same order (r, g, b, a). An RGB texture
+ * (At = 1) never comes here: DECAL is REPLACE for it, which draw.c draws with
+ * the cheaper white-primary trick.
+ */
+static const char* g_fragment_shader_textured_colormod_envdecal_assembly[] = {
+    "nop ; nop ; ldvary.r0 ; wrtmuc",
+    "nop ; fmul r1, r0, rf0 ; wrtmuc",
+    "fadd rf6, r1, r5 ; nop ; ldvary.r0",
+    "nop ; fmul r1, r0, rf0",
+    "fadd rf5, r1, r5 ; nop",
+    "nop ; nop",
+    "or tmut, rf5, rf5 ; nop ; thrsw",
+    "nop ; nop ; thrsw",
+    "or tmus, rf6, rf6 ; nop",
+
+    "nop ; nop ; ldtmu.rf4",
+    "nop ; nop ; ldtmu.rf3",
+
+    "nop ; nop ; ldunifrf.rf5",                 /* Cf, channel 0 */
+    "fsub r0, rf4.l, rf5 ; nop",
+    "nop ; fmul r0, r0, rf3.h",
+    "fadd rf7, rf5, r0 ; nop ; ldunifrf.rf5",   /* channel 1 */
+    "fsub r0, rf4.h, rf5 ; nop",
+    "nop ; fmul r0, r0, rf3.h",
+    "fadd rf8, rf5, r0 ; nop ; ldunifrf.rf5",   /* channel 2 */
+    "fsub r0, rf3.l, rf5 ; nop",
+    "nop ; fmul r0, r0, rf3.h",
+    "fadd rf9, rf5, r0 ; nop ; ldunifrf.rf10",  /* Av = Af */
+
+    "vfpack tlb, rf7, rf8  ; nop ; thrsw",
+    "vfpack tlb, rf9, rf10 ; nop",
+    "nop                   ; nop",
+};
+
+
+/*
  * Textured + SMOOTH + blend, software (ldtlb) path -- the three-way
  * combination none of the shaders above cover. A splice of two existing
  * pieces:
@@ -3126,6 +3165,53 @@ static const char* g_fragment_shader_multitexture_replace_assembly[] = {
 };
 
 /*
+ * GL_ADD for multitexture (EXT_texture_env_add on unit 1): Cv = C0 + C1,
+ * Av = A0 * A1, GL 1.3's ADD with unit 0's result as the previous stage --
+ * the same arithmetic as the unit-0 envadd shader, on the two texels this
+ * shader family fetches. Fetch section byte-for-byte the multitexture
+ * shader's; only the combine differs. The colour sums are clamped to 1.0 (ADD
+ * is the one mode that can exceed it); rf20 holds the 1.0, a unit-1 scratch
+ * register the decal/replace variants use the same way.
+ */
+static const char* g_fragment_shader_multitexture_add_assembly[] = {
+    "nop ; nop ; ldvary.r0 ; wrtmuc",
+    "nop ; fmul r1, r0, rf0 ; wrtmuc",
+    "fadd rf6, r1, r5 ; nop ; ldvary.r0",
+    "nop ; fmul r1, r0, rf0",
+    "fadd tmut, r1, r5 ; nop",
+    "nop ; nop",
+    "or tmus, rf6, rf6 ; nop",
+
+    "nop ; nop ; ldvary.r0 ; wrtmuc",
+    "nop ; fmul r1, r0, rf0 ; wrtmuc",
+    "fadd rf17, r1, r5 ; nop ; ldvary.r0",
+    "nop ; fmul r1, r0, rf0",
+    "fadd tmut, r1, r5 ; nop",
+    "nop ; nop",
+    "nop ; nop ; thrsw",
+    "nop ; nop ; thrsw",
+    "or tmus, rf17, rf17 ; nop",
+
+    "nop ; nop ; ldtmu.rf4",
+    "nop ; nop ; ldtmu.rf3",
+    "nop ; nop ; ldtmu.rf19",
+    "or rf20, 0x3f800000, 0x3f800000 ; nop ; ldtmu.rf18",
+
+    /* Combine: GL_ADD -- colour channels added and clamped, alpha multiplied. */
+    "fadd rf7, rf4.l, rf19.l ; nop",
+    "fadd rf8, rf4.h, rf19.h ; nop",
+    "fadd rf9, rf3.l, rf18.l ; nop",
+    "nop ; fmul rf10, rf3.h, rf18.h",
+    "fmin rf7, rf7, rf20 ; nop",
+    "fmin rf8, rf8, rf20 ; nop",
+    "fmin rf9, rf9, rf20 ; nop",
+
+    "vfpack tlb, rf7, rf8  ; nop ; thrsw",
+    "vfpack tlb, rf9, rf10 ; nop",
+    "nop                   ; nop",
+};
+
+/*
  * Blend-aware counterparts of the 3 combine variants above, for
  * mglDrawMultitexBuffer(GL_ONE, GL_SRC_COLOR|GL_SRC_ALPHA, ...) -- an
  * ADDITIVE blend, result = src*ONE + dst*dstFactor, NOT the translucency
@@ -3372,6 +3458,73 @@ static const char* g_fragment_shader_textured_smooth_envadd_assembly[] = {
 
     "vfpack tlb, rf7, rf8  ; nop ; thrsw", // thread-end thrsw
     "vfpack tlb, rf9, rf10 ; nop",
+    "nop                   ; nop",
+};
+
+/*
+ * TEXTURED, SMOOTH, GL_DECAL (a texture with alpha): the envadd shader above
+ * with the DECAL combine -- see the flat one.
+ */
+static const char* g_fragment_shader_textured_smooth_envdecal_assembly[] = {
+    /* [unchanged from g_fragment_shader_assembly] S/T reconstruction. */
+    "nop ; nop ; ldvary.r0 ; wrtmuc",
+    "nop ; fmul r1, r0, rf0 ; wrtmuc",
+    "fadd rf6, r1, r5 ; nop ; ldvary.r0",
+    "nop ; fmul r1, r0, rf0",
+    "fadd rf5, r1, r5 ; nop",
+
+    /* [unchanged] wait, write T/S into TMU, thrsw pair, ldtmu x2. */
+    "nop ; nop",
+    "or tmut, rf5, rf5 ; nop ; thrsw",
+    "nop ; nop ; thrsw",
+    "or tmus, rf6, rf6 ; nop",
+    "nop ; nop ; ldtmu.rf4", // texel channel pair 0,1 (.l,.h)
+    "nop ; nop ; ldtmu.rf3", // texel channel pair 2,3 (.l,.h)
+
+    /* Color-varying reads happen here, after ldtmu rather than before;
+     * the position is inert either way.
+     *
+     * The 6 floats per vertex this shader consumes (s,t,r,g,b,a) cannot be
+     * declared as ONE attribute record: the hardware's vec_size field is
+     * only 2 bits, so 4 components is the absolute maximum a single
+     * attribute record can represent. draw.c therefore splits them into
+     * two records, 4 + 2 components (see its glShaderStateAttributeRecord
+     * call site and v3d_vertex.h). */
+    "nop ; nop ; ldvary.r0",    // load r/w
+    "nop ; fmul r1, r0, rf0",   // r1 = r/w * w
+    "fadd rf20, r1, r5 ; nop", // rf20 = true vertex red
+
+    "nop ; nop ; ldvary.r0",    // load g/w
+    "nop ; fmul r1, r0, rf0",   // r1 = g/w * w
+    "fadd rf21, r1, r5 ; nop", // rf21 = true vertex green
+
+    "nop ; nop ; ldvary.r0",    // load b/w
+    "nop ; fmul r1, r0, rf0",   // r1 = b/w * w
+    "fadd rf22, r1, r5 ; nop", // rf22 = true vertex blue
+
+    "nop ; nop ; ldvary.r0",    // load a/w
+    "nop ; fmul r1, r0, rf0",   // r1 = a/w * w
+    "fadd rf23, r1, r5 ; nop", // rf23 = true vertex alpha
+
+    /* modulate: texel component * vertex-color component. The CPU side
+     * (draw.c's texbuf/texbuf2 population) swaps which value (b vs r) it
+     * writes into which buffer slot, to compensate for a cross-wiring
+     * between the two split attribute records -- see draw.c's own comment
+     * on that swap -- so rf20/rf21/rf22/rf23 hold true vertex
+     * red/green/blue/alpha here. */
+    /* GL_DECAL (a texture with alpha): Cv = Cp + At * (Ct - Cp), Av = Ap. */
+    "fsub r0, rf4.l, rf20 ; nop",
+    "nop ; fmul r0, r0, rf3.h",
+    "fadd rf7, rf20, r0 ; nop",
+    "fsub r0, rf4.h, rf21 ; nop",
+    "nop ; fmul r0, r0, rf3.h",
+    "fadd rf8, rf21, r0 ; nop",
+    "fsub r0, rf3.l, rf22 ; nop",
+    "nop ; fmul r0, r0, rf3.h",
+    "fadd rf9, rf22, r0 ; nop",
+
+    "vfpack tlb, rf7, rf8  ; nop ; thrsw", // thread-end thrsw
+    "vfpack tlb, rf9, rf23 ; nop",
     "nop                   ; nop",
 };
 
@@ -6609,6 +6762,70 @@ static const char* g_fragment_shader_multitexture_fog_assembly[] = {
      *
      * Only rf11/rf12/rf13 are needed: each uniform is consumed as it arrives and
      * the colour lerp runs one channel at a time. */
+    "nop ; nop ; ldunifrf.rf12",             // B
+    "nop ; fmul rf12, rf12, rf0",
+    "fadd rf11, rf11, rf12 ; nop ; ldunifrf.rf12",             // linear factor
+    "nop ; fmul rf12, rf12, rf0 ; ldunifrf.rf13",
+    "nop ; fmul rf13, rf13, rf0",
+    "nop ; fmul rf13, rf13, rf0",
+    "fadd rf12, rf12, rf13 ; nop",             // C*c + D*c*c
+    "or exp, rf12, rf12 ; nop",               // SFU: r4 = 2^x
+    "nop ; nop",                            // SFU latency
+    "nop ; nop ; ldunifrf.rf12",             // M
+    "nop ; fmul rf11, rf11, rf12",
+    "fsub rf13, 0x3f800000, rf12 ; nop",             // 1-M
+    "nop ; fmul rf13, rf13, r4",
+    "fadd rf11, rf11, rf13 ; nop",             // fog factor
+    "fmax rf11, rf11, 0 ; nop",
+    "or rf12, 0x3f800000, 0x3f800000 ; nop",
+    "fmin rf11, rf11, rf12 ; nop ; ldunifrf.rf12",             // clamped to [0,1]
+    "fsub rf7, rf7, rf12 ; nop",
+    "nop ; fmul rf7, rf7, rf11",
+    "fadd rf7, rf7, rf12 ; nop ; ldunifrf.rf12",
+    "fsub rf8, rf8, rf12 ; nop",
+    "nop ; fmul rf8, rf8, rf11",
+    "fadd rf8, rf8, rf12 ; nop ; ldunifrf.rf12",
+    "fsub rf9, rf9, rf12 ; nop",
+    "nop ; fmul rf9, rf9, rf11",
+    "fadd rf9, rf9, rf12 ; nop",
+    "vfpack tlb, rf7, rf8  ; nop ; thrsw", // final thread-end thrsw
+    "vfpack tlb, rf9, rf10 ; nop",
+    "nop                   ; nop",
+};
+/*
+ * Multitexture (GL_ADD) + fog: g_fragment_shader_multitexture_fog_assembly
+ * with the multitexture_add combine in place of the multiply. The fog block
+ * and its uniform stream are unchanged, so the uniforms draw.c writes for the
+ * modulate fog shader serve this one as they are.
+ */
+static const char* g_fragment_shader_multitexture_add_fog_assembly[] = {
+    "nop ; nop ; ldvary.r0 ; wrtmuc",
+    "nop ; fmul r1, r0, rf0 ; wrtmuc",
+    "fadd rf6, r1, r5 ; nop ; ldvary.r0",
+    "nop ; fmul r1, r0, rf0",
+    "fadd tmut, r1, r5 ; nop",
+    "nop ; nop",
+    "or tmus, rf6, rf6 ; nop", /* triggers unit 0's fetch, queued */
+    "nop ; nop ; ldvary.r0 ; wrtmuc",
+    "nop ; fmul r1, r0, rf0 ; wrtmuc",
+    "fadd rf17, r1, r5 ; nop ; ldvary.r0",
+    "nop ; fmul r1, r0, rf0",
+    "fadd tmut, r1, r5 ; nop",
+    "nop ; nop",
+    "nop ; nop ; thrsw", /* last-thrsw signal, part 1 of 2 */
+    "nop ; nop ; thrsw",                  /* last-thrsw signal, part 2 of 2 */
+    "or tmus, rf17, rf17 ; nop",          /* triggers unit 1's fetch, queued */
+    "nop ; nop ; ldtmu.rf4",  // unit0 blue_green
+    "nop ; nop ; ldtmu.rf3",  // unit0 red_alpha
+    "nop ; nop ; ldtmu.rf19", // unit1 blue_green
+    "or rf20, 0x3f800000, 0x3f800000 ; nop ; ldtmu.rf18", // unit1 red_alpha
+    "fadd rf7, rf4.l, rf19.l ; nop",
+    "fadd rf8, rf4.h, rf19.h ; nop",
+    "fadd rf9, rf3.l, rf18.l ; nop",
+    "nop ; fmul rf10, rf3.h, rf18.h",
+    "fmin rf7, rf7, rf20 ; nop",
+    "fmin rf8, rf8, rf20 ; nop",
+    "fmin rf9, rf9, rf20 ; nop ; ldunifrf.rf11",
     "nop ; nop ; ldunifrf.rf12",             // B
     "nop ; fmul rf12, rf12, rf0",
     "fadd rf11, rf11, rf12 ; nop ; ldunifrf.rf12",             // linear factor
@@ -10249,6 +10466,16 @@ int v3d_assemble_builtin_shaders(V3DDevice* device)
                                   &v3d_shader_variants[V3D_SHADER_VARIANT_FRAGMENT_MULTITEXTURE_REPLACE]))
         return FALSE;
 
+    if (!v3d_assemble_one_shader(&device->deviceInfo, "fragment_multitexture_add",
+                                  g_fragment_shader_multitexture_add_assembly, V3D_ARRAY_SIZE(g_fragment_shader_multitexture_add_assembly),
+                                  &v3d_shader_variants[V3D_SHADER_VARIANT_FRAGMENT_MULTITEXTURE_ADD]))
+        return FALSE;
+
+    if (!v3d_assemble_one_shader(&device->deviceInfo, "fragment_multitexture_add_fog",
+                                  g_fragment_shader_multitexture_add_fog_assembly, V3D_ARRAY_SIZE(g_fragment_shader_multitexture_add_fog_assembly),
+                                  &v3d_shader_variants[V3D_SHADER_VARIANT_FRAGMENT_MULTITEXTURE_ADD_FOG]))
+        return FALSE;
+
     if (!v3d_assemble_one_shader(&device->deviceInfo, "fragment_untextured_alphatest_greater",
                                   g_fragment_shader_untextured_alphatest_greater_assembly, V3D_ARRAY_SIZE(g_fragment_shader_untextured_alphatest_greater_assembly),
                                   &v3d_shader_variants[V3D_SHADER_VARIANT_FRAGMENT_UNTEXTURED_ALPHATEST_GREATER]))
@@ -10272,6 +10499,16 @@ int v3d_assemble_builtin_shaders(V3DDevice* device)
     if (!v3d_assemble_one_shader(&device->deviceInfo, "fragment_shader_textured_colormod_envadd",
                                   g_fragment_shader_textured_colormod_envadd_assembly, V3D_ARRAY_SIZE(g_fragment_shader_textured_colormod_envadd_assembly),
                                   &v3d_shader_variants[V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_COLORMOD_ENVADD]))
+        return FALSE;
+
+    if (!v3d_assemble_one_shader(&device->deviceInfo, "fragment_shader_textured_colormod_envdecal",
+                                  g_fragment_shader_textured_colormod_envdecal_assembly, V3D_ARRAY_SIZE(g_fragment_shader_textured_colormod_envdecal_assembly),
+                                  &v3d_shader_variants[V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_COLORMOD_ENVDECAL]))
+        return FALSE;
+
+    if (!v3d_assemble_one_shader(&device->deviceInfo, "fragment_shader_textured_smooth_envdecal",
+                                  g_fragment_shader_textured_smooth_envdecal_assembly, V3D_ARRAY_SIZE(g_fragment_shader_textured_smooth_envdecal_assembly),
+                                  &v3d_shader_variants[V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_SMOOTH_ENVDECAL]))
         return FALSE;
 
     /* Remaining alpha_func variants: 5 comparison functions x
