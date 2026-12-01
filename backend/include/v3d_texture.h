@@ -312,6 +312,18 @@ void v3d_texture_upload_rgba8_level(V3DDevice* device, V3DTexture* tex, v3d_u8 l
                                      const void* src, v3d_u32 srcStride);
 
 /*
+ * glTexImage2D with NULL pixels: the level is defined, with no data from the
+ * application. Everything v3d_texture_upload_rgba8_level does except the copy
+ * -- the flush of tex->texture_mem (a fresh allocation is MEMF_CLEAR zeroes
+ * the CPU wrote, which the GPU must see) and the residency bookkeeping.
+ * `opaque` (the texture's no_alpha) fills the level with opaque black first:
+ * "no alpha" lives in the texel data here (alpha 255 at every upload), and
+ * GL samples alpha 1 from an RGB texture whatever its contents, where the
+ * zeroed block would give 0.
+ */
+void v3d_texture_define_level(V3DDevice* device, V3DTexture* tex, v3d_u8 level, v3d_u8 opaque);
+
+/*
  * For glTexSubImage2D: same as v3d_texture_upload_rgba8, but writes
  * only a sub-rectangle (xoffset,yoffset,width,height) of tex's EXISTING
  * tiled GPU memory, leaving the rest of the texture untouched. `src`
