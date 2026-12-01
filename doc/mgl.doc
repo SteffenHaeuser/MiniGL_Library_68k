@@ -6090,9 +6090,14 @@ mgl.lib/glDrawElements
 		
 		The lock fast path DECLINES, and the ordinary gather runs instead,
 		when an index falls outside the locked range, when the locked range is
-		larger than the chunk cap or larger than 65536, or when the position
-		array has 4 components. GL_EXT_compiled_vertex_array permits an
-		implementation to ignore the lock, so declining is legal.
+		larger than 65536, or when the position array has 4 components. A
+		locked range larger than the chunk cap is drawn in runs of consecutive
+		triangles, each gathering the span it covers (see glLockArrays), and
+		declines too when the index span reaches the index count or eight chunk
+		caps. Indices that jump between distant clusters within those bounds
+		are still drawn in runs, slowly (one per triangle at worst).
+		GL_EXT_compiled_vertex_array permits an implementation to ignore the
+		lock, so declining is legal.
 		
 		Texture coordinates: when this call comes from glEnd after a run of
 		glArrayElement calls, each slot uses the coordinate snapshotted at its
