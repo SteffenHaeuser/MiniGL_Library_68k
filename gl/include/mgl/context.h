@@ -900,9 +900,9 @@ struct GLcontext_t
 	MGLLight    Light[MGL_MAX_LIGHTS];
 	MGLMaterial Material;
 
-	/* GL_LIGHT_MODEL_AMBIENT. The other two light-model parameters are stored
-	 * and never acted on -- see the note in gl.h on why two-sided lighting is
-	 * out of reach at this vertex stage. */
+	/* GL_LIGHT_MODEL_AMBIENT, and GL_LIGHT_MODEL_TWO_SIDE, which draw.c's
+	 * two-pass emit reads (see BackMaterial below and the note in gl.h).
+	 * GL_LIGHT_MODEL_LOCAL_VIEWER is stored and never acted on. */
 	GLfloat     LightModelAmbient[4];
 	GLboolean   LightModelTwoSide;
 	GLboolean   LightModelLocalViewer;
@@ -977,7 +977,7 @@ struct GLcontext_t
 	 * ColorMaterialMode is stored as GL's own token so glGet can answer
 	 * GL_COLOR_MATERIAL_PARAMETER with what was set; light_Fold turns it into
 	 * the four selectors below. The face is stored for the same reason and is
-	 * not otherwise read -- there is one material here, not GL's pair.
+	 * read only by draw.c's two-sided emit (see BackMaterial).
 	 *
 	 * THE SECOND FOLD. Every tracked term is LINEAR in the vertex colour, so
 	 * each one folds to K0 + K1 * C with both halves known once the state is
@@ -1116,6 +1116,18 @@ struct GLcontext_t
 
 	/* Throttles the probe below: 24 reads over the bridge is cheap, not free. */
 	int                     hvsProbe;
+
+	/*
+	 * GL_LIGHT_MODEL_TWO_SIDE. GL has a front and a back material; Material
+	 * above is the FRONT one (and every lit draw's), BackMaterial the back.
+	 * A lit two-sided draw is emitted in two culled passes (draw.c,
+	 * gl_EmitPrimitiveV3DEx): front faces with Material, then back faces with
+	 * BackMaterial swapped in and LitBackPass set, which negates the normal
+	 * matrix in the lit uniform tail -- GL lights a back face with its
+	 * normal flipped. Under blending the back pass goes first.
+	 */
+	MGLMaterial             BackMaterial;
+	GLboolean               LitBackPass;
 
 };
 
