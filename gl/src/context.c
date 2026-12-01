@@ -816,9 +816,17 @@ static void vid_CloseDisplay(GLcontext context, GLboolean keep_backend)
 	/* The submit task goes before the display does: collect whatever frame is
 	 * in flight -- which is what releases the lock it holds, inside the task
 	 * -- and then wind the task down. Both are no-ops on the vid_OpenDisplay
-	 * failure path, where no task exists yet. */
+	 * failure path, where no task exists yet.
+	 *
+	 * The collect runs from any task: it busy-waits for the render and claims
+	 * the release under Forbid, and the display must not go while a render
+	 * still writes into it. The STOP only from the task that owns it, as in
+	 * vid_CloseWindow: it waits on the owner's reply port and signals, so a
+	 * fullscreen context deleted from another task hung there for good. Such
+	 * a context keeps its submit task instead, as a window context does. */
 	MGLFlushPendingRender(context);
-	MGLSubmitterStop(context);
+	if (MGLSubmitterIsCallers(context))
+		MGLSubmitterStop(context);
 
 #ifdef MGLV3D_FRAMEPROF
 	mglv3d_fp_close();
@@ -1369,16 +1377,17 @@ static void vid_CloseWindow(GLcontext context)
 	 * signals left for a new submitter and every frame was dropped. No-ops on
 	 * the open-failure paths, where no task exists yet.
 	 *
-	 * ONLY FROM THE TASK THAT OWNS IT -- the one that presented first. The
-	 * collect and the stop wait on the owner's signals and free them, so from
-	 * any other task they would hang (the reply goes to the owner) or free
-	 * that task's bits. A context deleted from another task than the one that
-	 * drew with it keeps its submit task, as every one did before. */
+	 * The collect runs from any task: it busy-waits for the render and claims
+	 * the release under Forbid, and the bitmap and the backend must not go
+	 * while a render still uses them. The STOP only from the task that owns
+	 * the submit task -- the one that presented first: it waits on the
+	 * owner's reply port and signals and frees them, so from any other task
+	 * it would hang (the reply goes to the owner) or free that task's bits. A
+	 * context deleted from another task than the one that drew with it keeps
+	 * its submit task, as every one did before. */
+	MGLFlushPendingRender(context);
 	if (MGLSubmitterIsCallers(context))
-	{
-		MGLFlushPendingRender(context);
 		MGLSubmitterStop(context);
-	}
 
 	if (context->bitmapLock)
 	{
