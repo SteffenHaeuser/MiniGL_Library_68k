@@ -844,10 +844,6 @@ void GLTexParameteri(GLcontext context, GLenum target, GLenum pname, GLint param
  * unpack side. GL_PACK_LSB_FIRST is stored and answered only -- it applies to
  * GL_BITMAP, which this driver never reads.
  */
-/* GL_UNPACK_SWAP_BYTES. One for the library rather than a context field, as
- * the driver has one context at a time; read only by tex_WideToByte. */
-static GLboolean s_unpack_swap = GL_FALSE;
-
 void GLPixelStorei(GLcontext context, GLenum pname, GLint param)
 {
 	switch(pname)
@@ -896,7 +892,7 @@ void GLPixelStorei(GLcontext context, GLenum pname, GLint param)
 			context->PackLsbFirst  = (param != 0) ? GL_TRUE : GL_FALSE;
 			break;
 		case GL_UNPACK_SWAP_BYTES:
-			s_unpack_swap = (param != 0) ? GL_TRUE : GL_FALSE;
+			context->UnpackSwapBytes = (param != 0) ? GL_TRUE : GL_FALSE;
 			break;
 
 		default:
@@ -1459,14 +1455,14 @@ static int tex_FormatComponents(GLenum format)
 	return 0;
 }
 
-static GLubyte tex_WideToByte(const GLubyte *p, GLenum type)
+static GLubyte tex_WideToByte(const GLubyte *p, GLenum type, GLboolean swap)
 {
 	GLfloat f;
 	union { GLubyte b[4]; GLuint u; } e;   /* the union aligns it */
 
 	/* GL_UNPACK_SWAP_BYTES: the element's bytes in reverse -- little-endian
 	 * data read on this big-endian host. A one-byte element has no order. */
-	if (s_unpack_swap && type != GL_BYTE)
+	if (swap && type != GL_BYTE)
 	{
 		int n = tex_WideTypeSize(type), i;
 
@@ -1520,7 +1516,7 @@ static GLubyte *tex_WideToBytes(GLcontext context, const GLvoid *pixels, int wid
 
 		for (x = 0; x < width * n; x++)
 		{
-			*d++ = tex_WideToByte(sp, type);
+			*d++ = tex_WideToByte(sp, type, context->UnpackSwapBytes);
 			sp += sz;
 		}
 	}
