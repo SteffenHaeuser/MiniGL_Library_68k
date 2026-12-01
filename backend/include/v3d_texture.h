@@ -223,6 +223,14 @@ typedef struct V3DTexture {
      *
      * Appended last, after no_alpha, so no existing field moves. */
     v3d_u32 last_draw_frame;
+
+    /* 1 = level 0 came from GL_ALPHA data or has an alpha-only
+     * internalformat: its texels are stored (1,1,1,A) -- white, so that
+     * GL_MODULATE gives GL's C = Cf. Under GL_ADD that white would saturate
+     * to white where GL gives C = Cf too, so draw.c keeps such a texture on
+     * GL_MODULATE when the environment is GL_ADD. Set by GLTexImage2DNoMIP
+     * after v3d_texture_alloc, like no_alpha. Appended last. */
+    v3d_u8  alpha_only;
 } V3DTexture;
 
 /*
