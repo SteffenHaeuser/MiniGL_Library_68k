@@ -323,7 +323,9 @@ mgl.lib/--info--
 	    glRasterPos, glPixelZoom, glPixelTransfer, glPixelMap.
 	  - Display-list state capture. A list records GEOMETRY only -- see
 	    glNewList.
-	  - GL_NORMALIZE and GL_RESCALE_NORMAL. Deliberate; see glLightfv.
+	  - GL_RESCALE_NORMAL, and normalisation switched off: GL_NORMALIZE is
+	    accepted and stored, and normals are renormalised either way. See
+	    glLightfv.
 	  - The `i`, `s`, `d` and `b` spellings of most calls, where a provided
 	    spelling is usually a macro onto the float form and an absent one
 	    simply does not exist. glTexCoord and glVertex are the exception:
@@ -1538,17 +1540,18 @@ mgl.lib/MGLSetState
 		GL_POLYGON_OFFSET_FILL only.
 		GL_SHARED_TEXTURE_PALETTE_EXT - this driver has only the shared
 		palette, applied at upload, so it is in effect either way.
-		These three are named explicitly rather than left to fall through
+		GL_NORMALIZE - glIsEnabled answers what was set, GL_FALSE until
+		enabled, while the lit shaders renormalise every transformed normal
+		either way; see glLightfv.
+		GL_LINE_SMOOTH - lines are never smoothed.
+		These five are named explicitly rather than left to fall through
 		to GL_INVALID_ENUM, and glIsEnabled answers them truthfully.
 		
 		REFUSED, against GL 1.1: GL_STENCIL_TEST, GL_CLIP_PLANE0 to
-		GL_CLIP_PLANE5, GL_NORMALIZE, GL_LINE_SMOOTH, GL_POLYGON_SMOOTH,
-		GL_TEXTURE_1D and GL_AUTO_NORMAL record GL_INVALID_ENUM. All of them ARE
-		token values in <mgl/gl.h>, so a call can be written and compiled; what is
-		missing is the behaviour. GL_NORMALIZE is the odd one: it is always ON --
-		the shader renormalises every transformed normal -- so what cannot be
-		expressed is turning it OFF, and glIsEnabled answering GL_FALSE for it is
-		therefore the one answer this driver cannot make true.
+		GL_CLIP_PLANE5, GL_POLYGON_SMOOTH, GL_TEXTURE_1D and GL_AUTO_NORMAL
+		record GL_INVALID_ENUM. All of them ARE token values in <mgl/gl.h>,
+		so a call can be written and compiled; what is missing is the
+		behaviour.
 		
 		GL_TEXTURE_2D applies to the SERVER active texture unit
 		(glActiveTextureARB), not to both units.
@@ -3177,10 +3180,12 @@ mgl.lib/glEnable
 		enabling them is not an error, with nothing for the driver to do:
 		GL_POLYGON_OFFSET_LINE and GL_POLYGON_OFFSET_POINT (a line- or
 		point-mode polygon is drawn as real lines or points, not as an
-		offsettable polygon, so neither has anything to apply to) and
+		offsettable polygon, so neither has anything to apply to),
 		GL_SHARED_TEXTURE_PALETTE_EXT (the shared palette is the only palette
-		there is, so it is in effect either way). All three are answered
-		truthfully by glIsEnabled and the getters.
+		there is, so it is in effect either way), GL_NORMALIZE (the lit
+		shaders renormalise every transformed normal whatever it says; see
+		glLightfv) and GL_LINE_SMOOTH (lines are never smoothed). All five
+		are answered truthfully by glIsEnabled and the getters.
 
 		ACCEPTED, STORED, AND READ BY NOTHING: MGL_PERSPECTIVE_MAPPING. There
 		is no toggle to drive -- perspective correction is not optional on this
@@ -3199,13 +3204,10 @@ mgl.lib/glEnable
 		frame.
 
 		Capabilities GL 1.1 has and this driver refuses with GL_INVALID_ENUM:
-		GL_STENCIL_TEST, GL_CLIP_PLANEi, GL_NORMALIZE, GL_LINE_SMOOTH,
-		GL_POLYGON_SMOOTH, GL_LINE_STIPPLE, GL_POLYGON_STIPPLE, GL_TEXTURE_1D,
-		GL_COLOR_LOGIC_OP and GL_AUTO_NORMAL. Every one of those IS a token value
-		in <mgl/gl.h>; only GL_RESCALE_NORMAL is genuinely absent as a name.
-		GL_NORMALIZE is the odd one: the shader renormalises every transformed
-		normal anyway, so the behaviour is always on and what cannot be expressed
-		is switching it OFF. See glLightfv.
+		GL_STENCIL_TEST, GL_CLIP_PLANEi, GL_POLYGON_SMOOTH, GL_LINE_STIPPLE,
+		GL_POLYGON_STIPPLE, GL_TEXTURE_1D, GL_COLOR_LOGIC_OP and
+		GL_AUTO_NORMAL. Every one of those IS a token value in <mgl/gl.h>;
+		only GL_RESCALE_NORMAL is genuinely absent as a name.
 
 		GL_LIGHT_MODEL_TWO_SIDE is accepted and stored by the lighting calls and
 		never acted on; see glLightModelf. GL_COLOR_MATERIAL is real -- see
@@ -3851,11 +3853,11 @@ mgl.lib/glIsEnabled
 		A LEGAL GL 1.1 CAPABILITY THIS DRIVER DOES NOT IMPLEMENT still
 		answers GL_FALSE with NO error, because GL says querying one of
 		those is valid. The list is explicit: GL_STENCIL_TEST,
-		GL_LINE_SMOOTH, GL_POLYGON_SMOOTH, GL_LINE_STIPPLE,
+		GL_POLYGON_SMOOTH, GL_LINE_STIPPLE,
 		GL_POLYGON_STIPPLE, GL_COLOR_LOGIC_OP, GL_INDEX_LOGIC_OP,
-		GL_TEXTURE_1D, GL_AUTO_NORMAL, GL_NORMALIZE, GL_TEXTURE_GEN_R,
+		GL_TEXTURE_1D, GL_AUTO_NORMAL, GL_TEXTURE_GEN_R,
 		GL_TEXTURE_GEN_Q, the six GL_CLIP_PLANEn and the eighteen
-		GL_MAP1_/GL_MAP2_ evaluator maps -- 36 names. GL_COLOR_MATERIAL is
+		GL_MAP1_/GL_MAP2_ evaluator maps -- 34 names. GL_COLOR_MATERIAL is
 		not among them; see glColorMaterial.
 		
 		ALL OF THOSE TOKENS ARE DEFINED IN mgl/gl.h, each with its real
@@ -3879,6 +3881,10 @@ mgl.lib/glIsEnabled
 		GL_TRUE. Nothing reads the flag to render: this hardware is always
 		perspective-correct, so a program that disables it reads back GL_FALSE
 		while rendering does not change.
+
+		GL_NORMALIZE and GL_LINE_SMOOTH read back what was last set,
+		defaulting to GL_FALSE as GL says. Nothing reads either to render:
+		normals are always renormalised and lines are never smoothed.
 
 		SEEALSO
 		glEnable(), glDisable(), glGetBooleanv()
@@ -3947,8 +3953,9 @@ mgl.lib/glLineWidth
 		state is left alone; the check has to be explicit, because the
 		error-recording macro does not return.
 
-		There is no antialiased-line capability to go with it:
-		GL_LINE_SMOOTH is not a token in this header.
+		There is no antialiased line to go with it: GL_LINE_SMOOTH is
+		accepted by glEnable and stored, and lines are drawn unsmoothed
+		either way.
 
 		SEEALSO
 		glPointSize(), glGetFloatv(), glEnable()
@@ -5071,6 +5078,12 @@ mgl.lib/glTexGeni
 		linear. Any other value is stored and then IGNORED by the draw path,
 		which leaves that coordinate exactly as the application supplied it,
 		and no error is recorded. The mode value is not validated here.
+
+		GL_SPHERE_MAP reflects about the current normal carried into eye
+		space by the modelview's inverse transpose and NOT renormalised:
+		unlike the lit shaders, texgen leaves its length alone, and
+		GL_NORMALIZE, stored only, does not change that. A unit normal under
+		a modelview without scale gives GL's coordinates.
 
 		THE DEFAULT IS GL_EYE_LINEAR, GL 1.1 2.10.4's own, with the default
 		planes S = (1,0,0,0) and T = (0,1,0,0).
@@ -6797,10 +6810,10 @@ mgl.lib/glLightfv
 		shader has no branch with which to make it optional. An
 		application that supplies a deliberately NON-UNIT normal to scale
 		brightness therefore gets a different answer here than GL would
-		give with normalisation disabled. GL_NORMALIZE and
-		GL_RESCALE_NORMAL are not token values in <mgl/gl.h>, so neither
-		can be named in a call; naming them would be harmless for
-		GL_NORMALIZE and a lie for the other.
+		give with normalisation disabled. glEnable and glDisable accept
+		GL_NORMALIZE and only store it, so glIsEnabled answers what was
+		set while the shader renormalises either way. GL_RESCALE_NORMAL is
+		not a token value in <mgl/gl.h>.
 		
 		A DIRECTIONAL LIGHT IS APPROXIMATED. The shader has no branch, so it
 		always computes the direction as light position minus vertex position.

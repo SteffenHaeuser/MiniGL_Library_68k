@@ -982,12 +982,11 @@ void        GLCallList(GLcontext context, GLuint list);
 #define GL_SHININESS                0x1601
 #define GL_AMBIENT_AND_DIFFUSE      0x1602
 
-/* GL_NORMALIZE and GL_RESCALE_NORMAL are absent ON PURPOSE, not overlooked.
- * Without them the GL-conformant normal transform is n' = n . M_inv3x3 with NO
- * renormalisation, which is what lets the light direction be carried into
- * object space once per draw instead of every normal being transformed and
- * renormalised per vertex. Adding the token would oblige the shader to
- * renormalise, so do not add it without the shader work to honour it. */
+/* GL_NORMALIZE (above) is state only: glEnable/glDisable store it and
+ * glIsEnabled/glGet answer it, but the lit shaders transform every normal
+ * into eye space and renormalise it whatever the flag says, so normalisation
+ * is always on. Sphere-map texgen does not renormalise, flag or not.
+ * GL_RESCALE_NORMAL (GL 1.2) is not defined. */
 
 void        GLLightf(GLcontext context, GLenum light, GLenum pname, GLfloat param);
 void        GLLightfv(GLcontext context, GLenum light, GLenum pname, const GLfloat *params);
