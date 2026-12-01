@@ -223,6 +223,14 @@ typedef struct V3DTexture {
      *
      * Appended last, after no_alpha, so no existing field moves. */
     v3d_u32 last_draw_frame;
+
+    /* 1 = level 0 came from GL_ALPHA data or has an alpha-only
+     * internalformat: its texels are stored (1,1,1,A) -- white, so that
+     * GL_MODULATE gives GL's C = Cf. Under GL_ADD that white would saturate
+     * to white where GL gives C = Cf too, so draw.c keeps such a texture on
+     * GL_MODULATE when the environment is GL_ADD. Set by GLTexImage2DNoMIP
+     * after v3d_texture_alloc, like no_alpha. Appended last. */
+    v3d_u8  alpha_only;
 } V3DTexture;
 
 /*
@@ -276,13 +284,19 @@ int  v3d_texture_rename(V3DDevice* device, V3DTexture* tex, int copy_old);
  * full, in which case the caller must fall back. */
 int  v3d_texture_park_mem(V3DDevice* device, v3d_mem* mem);
 
+/* Park a block that nothing will want back -- a deleted texture's, or the
+ * level-0 block a mip-chain promotion left behind: the drain FREES it
+ * instead of keeping it in the recycling pool, which only renames draw
+ * from. Same return as v3d_texture_park_mem. */
+int  v3d_texture_retire_mem(V3DDevice* device, v3d_mem* mem);
+
 /* Everything parked so far may be named by the command list this present
  * submits, so it becomes releasable at the next successful render wait.
  * Call once per present, before any path that can drop the frame
  * (gl_FramePresent does it first): a dropped frame submits no command
  * list, so its parked blocks are named by nothing and equally safe to
  * release. */
-void v3d_texture_parked_mark_submitted(void);
+void v3d_texture_parked_mark_submitted(V3DDevice* device);
 
 /* Release parked blocks whose command list has retired. Call ONLY after a
  * render wait has actually succeeded. */
@@ -310,6 +324,18 @@ void v3d_texture_upload_rgba8(V3DDevice* device, V3DTexture* tex, const void* sr
  */
 void v3d_texture_upload_rgba8_level(V3DDevice* device, V3DTexture* tex, v3d_u8 level,
                                      const void* src, v3d_u32 srcStride);
+
+/*
+ * glTexImage2D with NULL pixels: the level is defined, with no data from the
+ * application. Everything v3d_texture_upload_rgba8_level does except the copy
+ * -- the flush of tex->texture_mem (a fresh allocation is MEMF_CLEAR zeroes
+ * the CPU wrote, which the GPU must see) and the residency bookkeeping.
+ * `opaque` (the texture's no_alpha) fills the level with opaque black first:
+ * "no alpha" lives in the texel data here (alpha 255 at every upload), and
+ * GL samples alpha 1 from an RGB texture whatever its contents, where the
+ * zeroed block would give 0.
+ */
+void v3d_texture_define_level(V3DDevice* device, V3DTexture* tex, v3d_u8 level, v3d_u8 opaque);
 
 /*
  * For glTexSubImage2D: same as v3d_texture_upload_rgba8, but writes

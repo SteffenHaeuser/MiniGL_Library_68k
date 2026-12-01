@@ -79,9 +79,10 @@
  * alpha channel for additive-blend emulation" helper) is not ported: RGBA8
  * always has an alpha channel, so there is nothing to convert to.
  *
- * `tex_Alloc`/`tex_Free`/`tex_Statistic`/`MGLTexMemStat` are the original's
- * small CPU allocator with byte accounting, unchanged; this file uses it for
- * the RGBA8 conversion scratch buffer.
+ * `tex_Alloc`/`tex_Free`/`tex_Statistic` are the original's small CPU
+ * allocator with byte accounting, unchanged; this file uses it for the RGBA8
+ * conversion scratch buffer. `MGLTexMemStat` adds the textures' own blocks to
+ * its count (see there).
  */
 
 #include "sysinc.h"
@@ -110,6 +111,7 @@ extern int  g_mglv3d_texture_park_overflows;              /* backend/hw/v3d_text
 
 static ULONG Allocated_Size = 0;
 static ULONG Peak_Size      = 0;
+static ULONG s_tex_peak_seen = 0;    /* mglTexMemStat's peak, see there */
 
 /*
  * The NULL check is load-bearing, not defensive tidiness. Without it this
@@ -158,14 +160,41 @@ void tex_Statistic(void)
  * with this one's peak. */
 void tex_ResetStats(void)
 {
-	Allocated_Size = 0;
-	Peak_Size      = 0;
+	Allocated_Size  = 0;
+	Peak_Size       = 0;
+	s_tex_peak_seen = 0;
 }
 
+/*
+ * mglTexMemStat: the memory textures take. The GPU-side blocks (texture_mem,
+ * one per resident texture, mip chain included) are what an application means
+ * by texture memory; the converter's CPU scratch (Allocated_Size above) is
+ * short-lived and only ever adds to them. Counting the scratch alone answered
+ * 0 with every texture loaded, which made the call useless to a game sizing its
+ * texture set. The blocks are summed at the call -- a stats query, never in a
+ * frame -- so no allocation path has to keep a second counter in step. The
+ * peak is the highest such answer, and the scratch peak where that is higher.
+ */
 void MGLTexMemStat(GLcontext context, GLint *Current, GLint *Peak)
 {
-	if (Current) *Current = (GLint)Allocated_Size;
-	if (Peak)    *Peak    = (GLint)Peak_Size;
+	ULONG sum = Allocated_Size;
+	int   i;
+
+	if (context && context->textureObjects)
+	{
+		for (i = 0; i < context->textureObjectCount; i++)
+		{
+			if (context->textureObjects[i])
+				sum += (ULONG)context->textureObjects[i]->texture_mem.size;
+		}
+	}
+	if (sum > s_tex_peak_seen)
+		s_tex_peak_seen = sum;
+	if (Peak_Size > s_tex_peak_seen)
+		s_tex_peak_seen = Peak_Size;
+
+	if (Current) *Current = (GLint)sum;
+	if (Peak)    *Peak    = (GLint)s_tex_peak_seen;
 }
 
 /* glIsTexture (GLIsTexture, after the range test below).
@@ -360,11 +389,11 @@ void GLDeleteTextures(GLcontext context, GLsizei n, const GLuint *textures)
 			 * AmigaOS since this is AllocVec memory, and it is bounded by the
 			 * deletes in that one frame. The counter is the signal to raise
 			 * V3D_TEX_PARK_MAX rather than to go looking for a leak. */
-			if (v3d_texture_park_mem(&context->device, &doomed->texture_mem) < 0)
+			if (v3d_texture_retire_mem(&context->device, &doomed->texture_mem) < 0)
 			{
 				MGLFlushPendingRender(context);
 
-				if (v3d_texture_park_mem(&context->device, &doomed->texture_mem) < 0)
+				if (v3d_texture_retire_mem(&context->device, &doomed->texture_mem) < 0)
 				{
 					g_mglv3d_texture_park_overflows++;
 					E(("GLDeleteTextures: park list full after a flush -- "
@@ -834,9 +863,10 @@ void GLTexParameteri(GLcontext context, GLenum target, GLenum pname, GLint param
  * alignments accept 1, 2, 4 or 8, and the row length and both skips must not
  * be negative. A rejected value leaves the old one in place.
  *
- * The default arm stays silent on purpose: the pnames this driver does not
- * implement (GL_UNPACK_SWAP_BYTES, GL_UNPACK_LSB_FIRST) are LEGAL GL names,
- * so answering GL_INVALID_ENUM would be wrong.
+ * The default arm stays silent on purpose: the pname this driver does not
+ * implement (GL_UNPACK_LSB_FIRST) is a LEGAL GL name, so answering
+ * GL_INVALID_ENUM would be wrong. GL_UNPACK_SWAP_BYTES is kept for the
+ * multi-byte component types (tex_WideToByte), the only ones it applies to.
  *
  * The pack row length, skips and byte order are stored because GLReadPixels
  * (others.c) packs its result with them, with the same validation as the
@@ -889,6 +919,9 @@ void GLPixelStorei(GLcontext context, GLenum pname, GLint param)
 			break;
 		case GL_PACK_LSB_FIRST:
 			context->PackLsbFirst  = (param != 0) ? GL_TRUE : GL_FALSE;
+			break;
+		case GL_UNPACK_SWAP_BYTES:
+			context->UnpackSwapBytes = (param != 0) ? GL_TRUE : GL_FALSE;
 			break;
 
 		default:
@@ -1412,6 +1445,135 @@ static void tex_SyncBeforeModify(GLcontext context, V3DTexture *tex)
 	tex->last_draw_frame = 0;
 }
 
+/*
+ * GL 1.1's OTHER COMPONENT TYPES (3.6.4, table 3.5): GL_FLOAT, GL_BYTE,
+ * GL_SHORT, GL_INT and the unsigned 16/32-bit ones. The upload paths read
+ * bytes only, and refused all of these with GL_INVALID_OPERATION (a float
+ * texture stayed undefined, white). They are converted here to the bytes the
+ * byte path expects -- GL's own conversion: floats clamped to [0,1], unsigned
+ * c/(2^b-1), signed (2c+1)/(2^b-1) clamped at 0 -- honouring the unpack state
+ * (row length, skips, and the alignment GL applies only to elements smaller
+ * than it), and the result is uploaded with a tight unpack state.
+ */
+static int tex_IsWideType(GLenum type)
+{
+	return (type == GL_FLOAT || type == GL_BYTE || type == GL_SHORT || type == GL_INT
+	     || type == GL_UNSIGNED_SHORT || type == GL_UNSIGNED_INT) ? 1 : 0;
+}
+
+static int tex_WideTypeSize(GLenum type)
+{
+	if (type == GL_BYTE)
+		return 1;
+	if (type == GL_SHORT || type == GL_UNSIGNED_SHORT)
+		return 2;
+	return 4;
+}
+
+/* Components per pixel of the formats the byte path takes, 0 for any other. */
+static int tex_FormatComponents(GLenum format)
+{
+	switch (format)
+	{
+		case GL_RGBA: case 4:            return 4;
+		case GL_RGB:  case 3:            return 3;
+		case GL_LUMINANCE_ALPHA: case 2: return 2;
+		case GL_LUMINANCE: case 1:       return 1;
+		case GL_ALPHA:                   return 1;
+	}
+	return 0;
+}
+
+static GLubyte tex_WideToByte(const GLubyte *p, GLenum type, GLboolean swap)
+{
+	GLfloat f;
+	union { GLubyte b[4]; GLuint u; } e;   /* the union aligns it */
+
+	/* GL_UNPACK_SWAP_BYTES: the element's bytes in reverse -- little-endian
+	 * data read on this big-endian host. A one-byte element has no order. */
+	if (swap && type != GL_BYTE)
+	{
+		int n = tex_WideTypeSize(type), i;
+
+		for (i = 0; i < n; i++)
+			e.b[i] = p[n - 1 - i];
+		p = e.b;
+	}
+
+	switch (type)
+	{
+		case GL_FLOAT:          f = *(const GLfloat *)p;                                      break;
+		case GL_BYTE:           f = (2.0f * (GLfloat)*(const GLbyte *)p + 1.0f) / 255.0f;      break;
+		case GL_SHORT:          f = (2.0f * (GLfloat)*(const GLshort *)p + 1.0f) / 65535.0f;   break;
+		case GL_INT:            f = (GLfloat)((2.0 * (double)*(const GLint *)p + 1.0) / 4294967295.0); break;
+		case GL_UNSIGNED_SHORT: f = (GLfloat)*(const GLushort *)p / 65535.0f;                  break;
+		default:                f = (GLfloat)((double)*(const GLuint *)p / 4294967295.0);      break;
+	}
+	if (!(f > 0.0f))          /* also NaN */
+		return 0;
+	if (f >= 1.0f)
+		return 255;
+	return (GLubyte)(f * 255.0f + 0.5f);
+}
+
+/* The client's texels as tightly packed bytes (tex_Alloc'd), or NULL. */
+static GLubyte *tex_WideToBytes(GLcontext context, const GLvoid *pixels, int width, int height,
+                                GLenum format, GLenum type)
+{
+	int     n     = tex_FormatComponents(format);
+	int     sz    = tex_WideTypeSize(type);
+	int     rowLen = (context->CurUnpackRowLength > 0) ? context->CurUnpackRowLength : width;
+	int     align = context->UnpackAlign;
+	ULONG   rowBytes = (ULONG)rowLen * (ULONG)n * (ULONG)sz;
+	GLubyte *out, *d;
+	const GLubyte *src;
+	int     x, y;
+
+	if (sz < align && (rowBytes % (ULONG)align))
+		rowBytes += (ULONG)align - (rowBytes % (ULONG)align);
+
+	out = (GLubyte *)tex_Alloc((ULONG)(width * height * n));
+	if (!out)
+		return NULL;
+
+	src = (const GLubyte *)pixels + (ULONG)context->CurUnpackSkipRows * rowBytes
+	                              + (ULONG)context->CurUnpackSkipPixels * (ULONG)(n * sz);
+	d = out;
+	for (y = 0; y < height; y++)
+	{
+		const GLubyte *sp = src + (ULONG)y * rowBytes;
+
+		for (x = 0; x < width * n; x++)
+		{
+			*d++ = tex_WideToByte(sp, type, context->UnpackSwapBytes);
+			sp += sz;
+		}
+	}
+	return out;
+}
+
+typedef struct { GLint rowlen, skippix, skiprows, align; } tex_UnpackSave;
+
+static void tex_TightUnpack(GLcontext context, tex_UnpackSave *sv)
+{
+	sv->rowlen   = context->CurUnpackRowLength;
+	sv->skippix  = context->CurUnpackSkipPixels;
+	sv->skiprows = context->CurUnpackSkipRows;
+	sv->align    = context->UnpackAlign;
+	context->CurUnpackRowLength  = 0;
+	context->CurUnpackSkipPixels = 0;
+	context->CurUnpackSkipRows   = 0;
+	context->UnpackAlign         = 1;
+}
+
+static void tex_RestoreUnpack(GLcontext context, const tex_UnpackSave *sv)
+{
+	context->CurUnpackRowLength  = sv->rowlen;
+	context->CurUnpackSkipPixels = sv->skippix;
+	context->CurUnpackSkipRows   = sv->skiprows;
+	context->UnpackAlign         = sv->align;
+}
+
 void GLTexImage2DNoMIP(GLcontext context, GLenum gltarget, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLint border, GLenum format, GLenum type, const GLvoid *pixels)
 {
 	int current;
@@ -1429,12 +1591,16 @@ void GLTexImage2DNoMIP(GLcontext context, GLenum gltarget, GLint level, GLint in
 
 	/* Both refused before anything is touched. The type check matters most:
 	 * tex_GLFormatToSrcFmt maps GL_RGBA and GL_RGB without looking at `type`,
-	 * so float or short pixels would be uploaded as though they were bytes.
+	 * so any other type would be uploaded as though it were bytes (the wide
+	 * types are converted to bytes first, below).
 	 * The packed 16-bit formats may arrive in `format` instead, which
 	 * tex_GLFormatToSrcFmt accepts either way. */
-	if (type != GL_UNSIGNED_BYTE && type != MGL_UNSIGNED_SHORT_5_6_5 && type != MGL_UNSIGNED_SHORT_4_4_4_4)
+	if (type != GL_UNSIGNED_BYTE && type != MGL_UNSIGNED_SHORT_5_6_5 && type != MGL_UNSIGNED_SHORT_4_4_4_4
+	    && !(tex_IsWideType(type) && tex_FormatComponents(format) != 0))
 	{
-		GLFlagError(context, 1, GL_INVALID_OPERATION);
+		/* GL 1.1: an unknown type, or a type the format cannot take, is
+		 * GL_INVALID_ENUM. */
+		GLFlagError(context, 1, GL_INVALID_ENUM);
 		return;
 	}
 	if (gltarget != GL_TEXTURE_2D) { GLFlagError(context, 1, GL_INVALID_ENUM); return; }
@@ -1449,6 +1615,34 @@ void GLTexImage2DNoMIP(GLcontext context, GLenum gltarget, GLint level, GLint in
 	    height < 0 || height > MGL_MAX_TEXTURE_SIZE)
 	{
 		GLFlagError(context, 1, GL_INVALID_VALUE);
+		return;
+	}
+
+	/* Float, short, int ... texels: converted to bytes and uploaded through
+	 * the byte path below (tex_WideToBytes). NULL pixels need no conversion
+	 * and allocate as bytes would. */
+	if (tex_IsWideType(type))
+	{
+		GLubyte *bytes;
+		tex_UnpackSave sv;
+
+		if (pixels == NULL)
+		{
+			GLTexImage2DNoMIP(context, gltarget, level, internalformat, width, height, border,
+			                  format, GL_UNSIGNED_BYTE, NULL);
+			return;
+		}
+		bytes = tex_WideToBytes(context, pixels, width, height, format, type);
+		if (bytes == NULL)
+		{
+			GLFlagError(context, 1, GL_OUT_OF_MEMORY);
+			return;
+		}
+		tex_TightUnpack(context, &sv);
+		GLTexImage2DNoMIP(context, gltarget, level, internalformat, width, height, border,
+		                  format, GL_UNSIGNED_BYTE, bytes);
+		tex_RestoreUnpack(context, &sv);
+		tex_Free(bytes);
 		return;
 	}
 
@@ -1507,6 +1701,14 @@ void GLTexImage2DNoMIP(GLcontext context, GLenum gltarget, GLint level, GLint in
 		srcfmt = tex_GLFormatToSrcFmt(format, type);
 		GLFlagError(context, srcfmt < 0, GL_INVALID_ENUM);
 		if (srcfmt < 0) return;
+
+		/* NULL pixels: the level exists without data (GL 1.1 3.8.1). Never
+		 * read a source from address 0 -- see v3d_texture_define_level. */
+		if (pixels == NULL)
+		{
+			v3d_texture_define_level(&context->device, mip, (v3d_u8)level, mip->no_alpha);
+			return;
+		}
 
 		/* The level inherits the texture's no_alpha, set from level 0's
 		 * internalformat: GL calls a chain with mismatched formats
@@ -1623,8 +1825,26 @@ void GLTexImage2DNoMIP(GLcontext context, GLenum gltarget, GLint level, GLint in
 	 * alike (the last may change internalformat without changing size).
 	 * Must follow v3d_texture_alloc, whose memset clears the field. */
 	tex->no_alpha = (v3d_u8)tex_InternalFormatNoAlpha(internalformat);
+	/* And whether its texels are the white-plus-alpha of GL_ALPHA data --
+	 * see V3DTexture.alpha_only. */
+	tex->alpha_only = (v3d_u8)(srcfmt == V3D_SRCFMT_A8
+	                           || internalformat == GL_ALPHA || internalformat == GL_ALPHA8);
 
-	if (srcfmt == V3D_SRCFMT_RGBA8 && !tex->no_alpha
+	if (pixels == NULL)
+	{
+		/* GL 1.1 3.8.1: NULL pixels allocate the texture with undefined
+		 * contents -- the usual way to make a render-to-texture target before
+		 * glCopyTexSubImage2D. Nothing is read: the copy below used to read
+		 * width x height texels from address 0, i.e. the Amiga's chip RAM,
+		 * CIAs and custom-chip registers over the real bus -- 16.5 s for an
+		 * empty 2048x2048 RGB texture, and an RGBA one froze the machine on
+		 * the custom-chip strobes. A new allocation is MEMF_CLEAR, so the
+		 * texture starts transparent black, and an RGB one opaque black (GL
+		 * samples alpha 1 from it; see v3d_texture_define_level); a same-size
+		 * RGBA re-definition keeps its old texels, which GL equally allows. */
+		v3d_texture_define_level(&context->device, tex, 0, tex->no_alpha);
+	}
+	else if (srcfmt == V3D_SRCFMT_RGBA8 && !tex->no_alpha
 	    && tex_UnpackIsTrivial(context, width))
 	{
 		/* Already exactly what the backend wants -- no scratch buffer. */
@@ -1696,11 +1916,48 @@ void GLTexSubImage2DNoMIP(GLcontext context, GLenum target, GLint level, GLint x
 	if (target != GL_TEXTURE_2D) { GLFlagError(context, 1, GL_INVALID_ENUM); return; }
 
 	/* The type refusal GLTexImage2DNoMIP has: tex_GLFormatToSrcFmt maps
-	 * GL_RGBA and GL_RGB without looking at `type`, so float or short pixels
-	 * would be written into the texture as though they were bytes. */
-	if (type != GL_UNSIGNED_BYTE && type != MGL_UNSIGNED_SHORT_5_6_5 && type != MGL_UNSIGNED_SHORT_4_4_4_4)
+	 * GL_RGBA and GL_RGB without looking at `type`, so any other type would
+	 * be written into the texture as though it were bytes (the wide types are
+	 * converted first, below). */
+	if (type != GL_UNSIGNED_BYTE && type != MGL_UNSIGNED_SHORT_5_6_5 && type != MGL_UNSIGNED_SHORT_4_4_4_4
+	    && !(tex_IsWideType(type) && tex_FormatComponents(format) != 0))
 	{
-		GLFlagError(context, 1, GL_INVALID_OPERATION);
+		GLFlagError(context, 1, GL_INVALID_ENUM);
+		return;
+	}
+
+	/* Float, short, int ... texels: as in GLTexImage2DNoMIP. */
+	if (tex_IsWideType(type))
+	{
+		GLubyte *bytes;
+		tex_UnpackSave sv;
+
+		/* The byte path's own errors, before anything is read: GL 1.1
+		 * 3.8.2 makes a negative size GL_INVALID_VALUE, and a sub-image of
+		 * a name with no texture GL_INVALID_OPERATION. */
+		if (width < 0 || height < 0)
+		{
+			GLFlagError(context, 1, GL_INVALID_VALUE);
+			return;
+		}
+		if (context->textureObjects[current] == NULL)
+		{
+			GLFlagError(context, 1, GL_INVALID_OPERATION);
+			return;
+		}
+		if (pixels == NULL || width == 0 || height == 0)
+			return;
+		bytes = tex_WideToBytes(context, pixels, width, height, format, type);
+		if (bytes == NULL)
+		{
+			GLFlagError(context, 1, GL_OUT_OF_MEMORY);
+			return;
+		}
+		tex_TightUnpack(context, &sv);
+		GLTexSubImage2DNoMIP(context, target, level, xoffset, yoffset, width, height,
+		                     format, GL_UNSIGNED_BYTE, bytes);
+		tex_RestoreUnpack(context, &sv);
+		tex_Free(bytes);
 		return;
 	}
 
@@ -1756,6 +2013,10 @@ void GLTexSubImage2DNoMIP(GLcontext context, GLenum target, GLint level, GLint x
 		if ((xoffset < 0) || (yoffset < 0) ||
 		    ((xoffset + width) > lvl_w) || ((yoffset + height) > lvl_h)) return;
 	}
+
+	/* No source, nothing to write -- and no read from address 0 (see
+	 * GLTexImage2DNoMIP's NULL case). */
+	if (pixels == NULL) return;
 
 	/* THE SAME THREE-TERM FAST PATH GLTexImage2DNoMIP HAS, and it needs all
 	 * three terms. The uploader takes a const source with its own stride and

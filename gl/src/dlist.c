@@ -47,11 +47,10 @@
  *     A list whose effect depends on, say, a glBindTexture inside it will not
  *     reproduce that on replay.
  *
- *   - CAPACITY. A capture can only hold what the vertex buffer held, so a block
- *     longer than VertexBufferSize is truncated at capture exactly as it would be
+ *   - CAPACITY. A capture can only hold what the vertex buffer held. The buffer
+ *     grows with the block up to MGL_VB_GROW_MAX (65,536, gl.h), so scene03's
+ *     64,516 fits; a longer block is truncated at capture exactly as it would be
  *     when drawn directly, with GL_OUT_OF_MEMORY already flagged by GLVertex4f.
- *     scene03's 64,516 needs mglChooseVertexBufferSize before MGLCreateContext;
- *     glutInit already asks for 65,536.
  *
  *   - One list namespace, file-static rather than per-context. GL scopes lists to a
  *     context share group; this driver runs one context at a time (MGLCreateContext
@@ -172,9 +171,55 @@ void dl_FreeAll(void)
     s_list      = NULL;
     s_nlist     = 0;
     s_compiling = 0;
+    s_mode      = 0;
 }
 
 /* ---------------------------------------------------------------- names ---- */
+
+/* SEVERAL CONTEXTS (draw.c, mglv3d_ContextSwitch): the lists, their names and
+ * the list being compiled belong to the context that made them, so all of
+ * this file's state travels with it. One namespace for every program let two
+ * programs that name their lists themselves (glNewList(1, ...) without
+ * glGenLists) overwrite each other's, and another context's glEnd was
+ * captured into a list being compiled. With no context to switch to (before
+ * a create) the state is empty; MGLDeleteContext frees the running context's
+ * lists (dl_FreeAll). */
+void dl_SwapContext(GLcontext from, GLcontext to)
+{
+    if (from)
+    {
+        from->DlList      = (void *)s_list;
+        from->DlNList     = s_nlist;
+        from->DlCompiling = s_compiling;
+        from->DlMode      = s_mode;
+    }
+    if (to)
+    {
+        s_list      = (dl_list *)to->DlList;
+        s_nlist     = to->DlNList;
+        s_compiling = to->DlCompiling;
+        s_mode      = to->DlMode;
+    }
+    else
+    {
+        s_list      = NULL;
+        s_nlist     = 0;
+        s_compiling = 0;
+        s_mode      = 0;
+    }
+}
+
+/* For glGet (others.c): the list being compiled (0 when none) and its mode
+ * (0 when none, as GL answers GL_LIST_MODE outside glNewList/glEndList). */
+GLuint dl_CompilingList(void)
+{
+    return s_compiling;
+}
+
+GLenum dl_CompilingMode(void)
+{
+    return (s_compiling != 0) ? s_mode : (GLenum)0;
+}
 
 /*
  * GL requires `range` CONSECUTIVE unused names and returns the first, or 0 if it

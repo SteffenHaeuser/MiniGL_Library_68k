@@ -551,6 +551,15 @@ static GLenum mgl_BlendEquationToGL(v3d_u32 mode)
 	}
 }
 
+/* dlist.c: the list being compiled and its mode, for glGet. */
+extern GLuint dl_CompilingList(void);
+extern GLenum dl_CompilingMode(void);
+
+/* GL_MAX_LIST_NESTING, which gl.h does not name. */
+#ifndef MGL_MAX_LIST_NESTING
+#define MGL_MAX_LIST_NESTING 0x0B31
+#endif
+
 /* Returns how many values were written into v, 0 if this driver cannot
  * answer the name. v must hold MGL_QUERY_MAX floats. */
 static int mgl_QueryState(GLcontext context, GLenum pname, GLfloat *v)
@@ -575,6 +584,15 @@ static int mgl_QueryState(GLcontext context, GLenum pname, GLfloat *v)
 		case GL_SHARED_TEXTURE_PALETTE_EXT:
 			v[0] = (GLfloat)context->SharedTexturePalette_State;
 			return 1;
+		case GL_NORMALIZE:           v[0] = (GLfloat)context->Normalize_State;           return 1;
+		case GL_LINE_SMOOTH:         v[0] = (GLfloat)context->LineSmooth_State;          return 1;
+		/* Display lists (dlist.c). GL 1.1 lists all four as glGet names, and
+		 * a client asking set GL_INVALID_ENUM. GL_LIST_BASE is 0: there is no
+		 * glListBase here. GL_MAX_LIST_NESTING is GL's own minimum. */
+		case GL_LIST_INDEX:          v[0] = (GLfloat)dl_CompilingList();                 return 1;
+		case GL_LIST_MODE:           v[0] = (GLfloat)dl_CompilingMode();                 return 1;
+		case GL_LIST_BASE:           v[0] = 0.0f;                                         return 1;
+		case MGL_MAX_LIST_NESTING:   v[0] = 64.0f;                                        return 1;
 		case GL_TEXTURE_GEN_S:       v[0] = (GLfloat)context->TextureGenS_State;         return 1;
 		case GL_TEXTURE_GEN_T:       v[0] = (GLfloat)context->TextureGenT_State;         return 1;
 		case GL_TEXTURE_2D:
@@ -857,7 +875,12 @@ const GLubyte * GLGetString(GLcontext context, GLenum name)
 			 * NOTE the MGL_ prefixes on two entries are deliberate and must
 			 * stay: "GL_MGL_ARB_multitexture" CONTAINS "GL_ARB_multitexture"
 			 * as a substring, so strstr-based detection still finds it. */
-			return (const GLubyte*)"GL_MGL_ARB_multitexture GL_EXT_compiled_vertex_array GL_MGL_packed_pixels GL_EXT_color_table GL_EXT_paletted_texture GL_EXT_shared_texture_palette";
+			/* GL_EXT_texture_env_add: GL_ADD is accepted on both units and
+			 * drawn on unit 0 (the plain textured shapes) and unit 1
+			 * (multitexture, with and without fog). Clients look for the
+			 * name before they use GL_ADD at all (Zod drew its hit flash
+			 * plain on PiStorm3D for want of it). */
+			return (const GLubyte*)"GL_MGL_ARB_multitexture GL_EXT_compiled_vertex_array GL_MGL_packed_pixels GL_EXT_color_table GL_EXT_paletted_texture GL_EXT_shared_texture_palette GL_EXT_texture_env_add";
 
 		/*
 		 * GL says an unrecognised name is GL_INVALID_ENUM and the return is 0.
@@ -1023,6 +1046,8 @@ GLboolean GLIsEnabled(GLcontext context, GLenum cap)
 		case GL_POLYGON_OFFSET_LINE:
 		case GL_POLYGON_OFFSET_POINT:
 		case GL_SHARED_TEXTURE_PALETTE_EXT:
+		case GL_NORMALIZE:
+		case GL_LINE_SMOOTH:
 		case GL_TEXTURE_GEN_S:
 		case GL_TEXTURE_GEN_T:
 		case GL_TEXTURE_2D:
@@ -1064,13 +1089,12 @@ GLboolean GLIsEnabled(GLcontext context, GLenum cap)
 		 * client that asserts on glGetError.
 		 *
 		 * NAMED, from <mgl/gl.h>, so a client can pass one by name too. The
-		 * values are the ones two real GL headers agree on, all 37 of them. */
+		 * values are the ones two real GL headers agree on, all 34 of them. */
 		case GL_STENCIL_TEST:
-		case GL_LINE_SMOOTH:   case GL_LINE_STIPPLE:
+		case GL_LINE_STIPPLE:
 		case GL_POLYGON_SMOOTH: case GL_POLYGON_STIPPLE:
 		case GL_COLOR_LOGIC_OP: case GL_INDEX_LOGIC_OP:
 		case GL_TEXTURE_1D:    case GL_AUTO_NORMAL:
-		case GL_NORMALIZE:
 		/* The vertex cannot carry r or q -- see glTexGeni. */
 		case GL_TEXTURE_GEN_R: case GL_TEXTURE_GEN_Q:
 		/* There is no CPU clipper. */
@@ -1444,7 +1468,13 @@ static void mgl_ReadColor(GLcontext context, GLint x, GLint y, GLsizei width, GL
 		{
 			const UBYTE *p = srcrow + (ULONG)wx * 4;
 			GLubyte *dst = dstrow + (ULONG)(pack->skippixels + (wx - x)) * (ULONG)(n * s);
-			ULONG b = p[0], g = p[1], r = p[2], al = p[3];
+			/* B,G,R,A in memory unless the target is R,G,B,A (TargetRGBA,
+			 * context.h) -- the scratch buffer included, which is stored
+			 * and loaded in the target's order. */
+			ULONG b = context->TargetRGBA ? p[2] : p[0];
+			ULONG g = p[1];
+			ULONG r = context->TargetRGBA ? p[0] : p[2];
+			ULONG al = p[3];
 			ULONG c[4];
 			int k;
 
@@ -1575,6 +1605,32 @@ void MGLExit(GLcontext context)
 	context->Running = GL_FALSE;
 }
 
+/* SEVERAL CONTEXTS: MGLMainLoop runs the program's whole loop, so the shared
+ * library's shell calls it outside its library lock (a lock held across the
+ * loop would stop every other program) -- but the loop's own flushes touch
+ * the backend's shared lists. The shell points this at a function that takes
+ * its lock (enter != 0, answering 0 when the context is no live one) and
+ * releases it (enter == 0) around them; NULL, as in a static build, means
+ * nothing to take. The callbacks run outside it and
+ * lock per call themselves. */
+int (*mglv3d_LoopGuard)(GLcontext context, int enter) = 0;
+
+static void mgl_LoopFlush(GLcontext context)
+{
+	extern void MGLFlushPendingRender(GLcontext context);
+
+	if (!mglv3d_LoopGuard)
+	{
+		MGLFlushPendingRender(context);
+		return;
+	}
+	/* Entering answers whether the context is still live; the lock is held
+	 * either way and released by the second call. */
+	if (mglv3d_LoopGuard(context, 1))
+		MGLFlushPendingRender(context);
+	(void)mglv3d_LoopGuard(context, 0);
+}
+
 void MGLMainLoop(GLcontext context)
 {
 	struct IntuiMessage *imsg;
@@ -1625,8 +1681,7 @@ void MGLMainLoop(GLcontext context)
 		 * library call while a bitmap is locked (see vid_OpenDisplay,
 		 * context.c). Flushing it here, every iteration, guarantees no
 		 * lock is ever outstanding across this call. */
-		extern void MGLFlushPendingRender(GLcontext context);
-		MGLFlushPendingRender(context);
+		mgl_LoopFlush(context);
 
 		while (imsg = (struct IntuiMessage *)GetMsg(window->UserPort))
 		{
@@ -1748,7 +1803,7 @@ void MGLMainLoop(GLcontext context)
 			 * the rule the GetMsg flush above answers. Running is re-tested
 			 * because a handler may have called MGLExit. GLUT never reaches
 			 * this: GLUTMainLoop installs its trampoline unconditionally. */
-			MGLFlushPendingRender(context);
+			mgl_LoopFlush(context);
 			WaitPort(window->UserPort);
 		}
 	} /* While running */

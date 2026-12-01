@@ -540,6 +540,15 @@ static void vid_ResetRequests(void)
 	g_v3d_requested_zbuffer_bits = 32;
 }
 
+/* Contexts alive in the library (MGLInitContext succeeded, MGLDeleteContext
+ * not yet run). The buffers every context shares -- draw.c's vertex-number
+ * table and wireframe buffer, and the blank pointer sprite below -- are freed
+ * only with the last one. */
+static int s_live_contexts = 0;
+
+/* ONE blank sprite for every context's window: freed only when no other
+ * context is alive, since another fullscreen context's backdrop window may
+ * still be showing it (vid_DeletePointer). */
 static UWORD *MousePointer = 0;
 
 /* OF: AllocVec size 8 (was 12) with MEMF_PUBLIC, and the SetPointer
@@ -555,11 +564,16 @@ static void vid_Pointer(struct Window *window)
 	if (window)         SetPointer(window, MousePointer, 0, 0, 0, 0);
 }
 
-static void vid_DeletePointer(struct Window *window)
+static void vid_DeletePointer(GLcontext context, struct Window *window)
 {
 	if (window)         ClearPointer(window);
-	FreeVec(MousePointer);
-	MousePointer = 0;
+	/* No OTHER context alive: the caller is counted only if its init went
+	 * through (a create that failed in MGLInitContext is not). */
+	if (s_live_contexts - (context->LiveCounted ? 1 : 0) <= 0)
+	{
+		FreeVec(MousePointer);
+		MousePointer = 0;
+	}
 }
 
 /*
@@ -597,7 +611,7 @@ void MGLClearPointer(GLcontext context)
 	extern void MGLFlushPendingRender(GLcontext context);
 
 	MGLFlushPendingRender(context);
-	vid_DeletePointer(context->inputWindow);
+	vid_DeletePointer(context, context->inputWindow);
 }
 
 void GLScissor(GLcontext context, GLint x, GLint y, GLsizei width, GLsizei height)
@@ -629,6 +643,7 @@ void GLScissor(GLcontext context, GLint x, GLint y, GLsizei width, GLsizei heigh
 
 void MGLFlushPendingRender(GLcontext context);
 static void MGLSubmitterStop(GLcontext context);
+static GLboolean MGLSubmitterIsCallers(GLcontext context);
 
 /* THE HVS DISPLAY LIST, for the flip that writes its own plane pointer.
  *
@@ -815,9 +830,17 @@ static void vid_CloseDisplay(GLcontext context, GLboolean keep_backend)
 	/* The submit task goes before the display does: collect whatever frame is
 	 * in flight -- which is what releases the lock it holds, inside the task
 	 * -- and then wind the task down. Both are no-ops on the vid_OpenDisplay
-	 * failure path, where no task exists yet. */
+	 * failure path, where no task exists yet.
+	 *
+	 * The collect runs from any task: it busy-waits for the render and claims
+	 * the release under Forbid, and the display must not go while a render
+	 * still writes into it. The STOP only from the task that owns it, as in
+	 * vid_CloseWindow: it waits on the owner's reply port and signals, so a
+	 * fullscreen context deleted from another task hung there for good. Such
+	 * a context keeps its submit task instead, as a window context does. */
 	MGLFlushPendingRender(context);
-	MGLSubmitterStop(context);
+	if (MGLSubmitterIsCallers(context))
+		MGLSubmitterStop(context);
 
 #ifdef MGLV3D_FRAMEPROF
 	mglv3d_fp_close();
@@ -899,7 +922,8 @@ static void vid_CloseDisplay(GLcontext context, GLboolean keep_backend)
 	 * vid_OpenDisplay's own comment) -- v3dWindow stays NULL for the
 	 * whole fullscreen session, so vid_DeletePointer(v3dWindow) below
 	 * never actually clears a pointer from it (skips via its own NULL
-	 * check), it just does the real MousePointer FreeVec unconditionally.
+	 * check); it only frees the shared MousePointer sprite, when no other
+	 * context is alive.
 	 * inputWindow is the real window whose pointer vid_Pointer() actually
 	 * blanked -- ClearPointer it directly here.
 	 * MUST close inputWindow BEFORE CloseScreen below: it's a child
@@ -914,7 +938,7 @@ static void vid_CloseDisplay(GLcontext context, GLboolean keep_backend)
 		context->inputWindow = NULL;
 	}
 
-	vid_DeletePointer(context->v3dWindow);
+	vid_DeletePointer(context, context->v3dWindow);
 	if (context->v3dWindow) CloseWindow(context->v3dWindow);
 
 	if (context->v3dScreen) CloseScreen(context->v3dScreen);
@@ -1331,9 +1355,54 @@ Duh:
 	return GL_FALSE;
 }
 
+/*
+ * The byte order V3D's RGBA8 colour store has to write into this bitmap:
+ * 0 = B,G,R,A (r_b_swap on; PIXFMT_BGRA32), 1 = R,G,B,A (r_b_swap off;
+ * PIXFMT_RGBA32), -1 = neither (ARGB32, ABGR32, 15/16/24-bit, or not a CGX
+ * bitmap). The store as used here can swap R and B but not move alpha to the
+ * front, so the alpha-first layouts keep the B,G,R,A store they always had.
+ */
+/* r_b_swap for the colour buffer's tile stores and loads (TargetRGBA). */
+#define MGLV3D_RBSWAP(context) ((context)->TargetRGBA ? FALSE : TRUE)
+
+static int vid_TargetOrder(struct BitMap *bm)
+{
+	ULONG fmt;
+
+	if (!GetCyberMapAttr(bm, CYBRMATTR_ISCYBERGFX))
+		return -1;
+	fmt = GetCyberMapAttr(bm, CYBRMATTR_PIXFMT);
+	if (fmt == PIXFMT_BGRA32)
+		return 0;
+	if (fmt == PIXFMT_RGBA32)
+		return 1;
+	return -1;
+}
+
 static void vid_CloseWindow(GLcontext context)
 {
 	D(("vid_CloseWindow: entry, bitmapLock=%lx\n", (ULONG)context->bitmapLock));
+
+	/* The submit task goes first, exactly as in vid_CloseDisplay: collect the
+	 * frame in flight, then wind the task down. Every context shape gets one
+	 * at its first present (MGLSubmitterStart), so a window or bitmap context
+	 * that skipped this left the task running -- its 16 KB stack, its
+	 * timer.device request and three signals of the application's task --
+	 * on every delete, and after about five contexts the application had no
+	 * signals left for a new submitter and every frame was dropped. No-ops on
+	 * the open-failure paths, where no task exists yet.
+	 *
+	 * The collect runs from any task: it busy-waits for the render and claims
+	 * the release under Forbid, and the bitmap and the backend must not go
+	 * while a render still uses them. The STOP only from the task that owns
+	 * the submit task -- the one that presented first: it waits on the
+	 * owner's reply port and signals and frees them, so from any other task
+	 * it would hang (the reply goes to the owner) or free that task's bits. A
+	 * context deleted from another task than the one that drew with it keeps
+	 * its submit task, as every one did before. */
+	MGLFlushPendingRender(context);
+	if (MGLSubmitterIsCallers(context))
+		MGLSubmitterStop(context);
 
 	if (context->bitmapLock)
 	{
@@ -1418,6 +1487,10 @@ static GLboolean vid_OpenWindow(GLcontext context, int w, int h)
 		context->v3dWindow->RPort->BitMap);
 	if (!context->v3dBitMap) goto Duh;
 
+	/* An RGBA32 screen's friend bitmap is R,G,B,A: store without the swap.
+	 * Anything else keeps the B,G,R,A store it always had. */
+	context->TargetRGBA = (vid_TargetOrder(context->v3dBitMap) == 1) ? GL_TRUE : GL_FALSE;
+
 	context->v3dRastPort = malloc(sizeof(struct RastPort));
 	if (!context->v3dRastPort)
 	{
@@ -1495,6 +1568,10 @@ static GLboolean vid_AdoptWindow(GLcontext context, struct Window *window, int w
 	context->v3dBitMap = AllocBitMap((ULONG)w, (ULONG)h, 32, BMF_MINPLANES|BMF_DISPLAYABLE,
 		window->RPort->BitMap);
 	if (!context->v3dBitMap) goto Duh;
+
+	/* An RGBA32 screen's friend bitmap is R,G,B,A: store without the swap.
+	 * Anything else keeps the B,G,R,A store it always had. */
+	context->TargetRGBA = (vid_TargetOrder(context->v3dBitMap) == 1) ? GL_TRUE : GL_FALSE;
 
 	context->v3dRastPort = malloc(sizeof(struct RastPort));
 	if (!context->v3dRastPort)
@@ -1609,6 +1686,22 @@ static GLboolean vid_AdoptBitMap(GLcontext context, struct BitMap *bitmap, int w
 			       (unsigned long)context->bprow, w));
 			goto Duh;
 		}
+
+		/* AND IN THE BITMAP'S OWN ORDER WHERE THE STORE CAN WRITE IT. The
+		 * colour store wrote B,G,R,A into every bitmap, so an R8G8B8A8 one came
+		 * out with red and blue swapped; R,G,B,A is the same store without
+		 * r_b_swap. The alpha-first layouts (A8R8G8B8, A8B8G8R8) have no store
+		 * order here and keep the B,G,R,A they always got -- wrong colours, as
+		 * before, but a context: refusing it would hand a program that never
+		 * checked the result a NULL context, and a friend bitmap of the
+		 * Workbench is alpha-first whenever the Workbench is. */
+		{
+			int order = vid_TargetOrder(context->v3dBitMap);
+
+			if (order < 0)
+				E(("Warning: the supplied bitmap is neither B8G8R8A8 nor R8G8B8A8; drawn as B8G8R8A8\n"));
+			context->TargetRGBA = (order == 1) ? GL_TRUE : GL_FALSE;
+		}
 	}
 
 	GLScissor(context, 0, 0, w, h);
@@ -1719,6 +1812,97 @@ void mglChooseGuardBand(GLboolean flag)
 void mglChooseVertexBufferSize(int size)
 {
 	g_req.vertexBufferSize = size;
+}
+
+/*
+ * THE PER-VERTEX BUFFERS GROW WITH THE BLOCK. Every one of them -- the vertex
+ * buffer, the normal buffer, the glArrayElement index and texcoord snapshots,
+ * and draw.c's vertex-number table s_seq -- was sized once, at MGLInitContext,
+ * to mglChooseVertexBufferSize's value (1024 by default), and a glBegin/glEnd
+ * block longer than that lost every vertex past the limit with
+ * GL_OUT_OF_MEMORY. GL has no such limit and clients do not expect one: a
+ * 1,000-vertex mesh or a few hundred particles as one GL_QUADS block are
+ * ordinary, and RadeonGL's and GLTron's demos stopped on it.
+ *
+ * Called by GLVertex4f, GLNormal3f (inside a block only) and GLArrayElement
+ * when the block reaches the end: the size doubles, up to MGL_VB_GROW_MAX
+ * (gl.h). Nothing outside the open block points into these buffers -- the
+ * draws copy vertices into their own attribute memory at emit time, and a
+ * display-list replay swaps its own batch in and back -- except the array
+ * pointers MGLInitContext aims at VertexBuffer as placeholders (and
+ * GLGetPointerv recognises by address), which are moved along. So moving them
+ * mid-block is safe. All-or-nothing: on a failed allocation the old buffers
+ * stay, s_seq included, and the caller reports GL_OUT_OF_MEMORY as before.
+ * The grown size stays for the context's life. WBuffer is not grown: nothing
+ * in the core reads it.
+ */
+GLboolean mgl_GrowVertexBuffer(GLcontext context)
+{
+	extern GLboolean d_AllocSeq(int size);
+	GLuint     oldsize = context->VertexBufferSize;
+	GLuint     newsize;
+	MGLVertex *oldvb = context->VertexBuffer;
+	MGLVertex *vb;
+	MGLNormal *nb;
+	GLfloat   *ts, *tt;
+	GLuint    *ei;
+
+	if (oldsize >= MGL_VB_GROW_MAX)
+		return GL_FALSE;
+	newsize = oldsize * 2;
+	if (newsize < 256)
+		newsize = 256;
+	if (newsize > MGL_VB_GROW_MAX)
+		newsize = MGL_VB_GROW_MAX;
+
+	vb = malloc(sizeof(MGLVertex) * newsize);
+	nb = malloc(sizeof(MGLNormal) * newsize);
+	ei = malloc(sizeof(GLuint) * newsize);
+	ts = malloc(sizeof(GLfloat) * newsize);
+	tt = malloc(sizeof(GLfloat) * newsize);
+	/* d_AllocSeq allocates the new table before it frees the old one, so a
+	 * failure leaves the old table in place. */
+	if (!vb || !nb || !ei || !ts || !tt || !d_AllocSeq((int)newsize))
+		goto fail;
+
+	memcpy(vb, context->VertexBuffer, sizeof(MGLVertex) * oldsize);
+	memcpy(nb, context->NormalBuffer, sizeof(MGLNormal) * oldsize);
+	memcpy(ei, context->ElementIndex, sizeof(GLuint) * oldsize);
+	memcpy(ts, context->ElementTexS, sizeof(GLfloat) * oldsize);
+	memcpy(tt, context->ElementTexT, sizeof(GLfloat) * oldsize);
+
+	/* The placeholders MGLInitContext set for arrays the application has not
+	 * pointed anywhere yet follow the buffer, or glGetPointerv would answer a
+	 * freed address instead of NULL and a draw would read freed memory. */
+	if (context->ArrayPointer.verts == (UBYTE *)&oldvb->v.x)
+		context->ArrayPointer.verts = (UBYTE *)&vb->v.x;
+	if (context->ArrayPointer.colors == (UBYTE *)&oldvb->color)
+		context->ArrayPointer.colors = (UBYTE *)&vb->color;
+	if (context->ArrayPointer.texcoords == (UBYTE *)&oldvb->v.u0)
+		context->ArrayPointer.texcoords = (UBYTE *)&vb->v.u0;
+
+	free(context->VertexBuffer);
+	free(context->NormalBuffer);
+	free(context->ElementIndex);
+	free(context->ElementTexS);
+	free(context->ElementTexT);
+
+	context->VertexBuffer     = vb;
+	context->NormalBuffer     = nb;
+	context->ElementIndex     = ei;
+	context->ElementTexS      = ts;
+	context->ElementTexT      = tt;
+	context->VertexBufferSize = newsize;
+	D(("mgl_GrowVertexBuffer: %ld -> %ld vertices\n", (LONG)oldsize, (LONG)newsize));
+	return GL_TRUE;
+
+fail:
+	if (vb) free(vb);
+	if (nb) free(nb);
+	if (ei) free(ei);
+	if (ts) free(ts);
+	if (tt) free(tt);
+	return GL_FALSE;
 }
 
 void mglChooseMtexBufferSize(int size)
@@ -2472,6 +2656,16 @@ static GLboolean MGLSubmitterStart(GLcontext context)
 	return GL_TRUE;
 }
 
+/* TRUE when the calling task may collect and stop the submitter: there is
+ * none, or the caller is its owner, whose signals its reply port and death
+ * signal are. */
+static GLboolean MGLSubmitterIsCallers(GLcontext context)
+{
+	struct MGLSubmitter *s = context->submitter;
+
+	return (GLboolean)(s == NULL || s->owner == FindTask(NULL));
+}
+
 /* Callers must have collected any outstanding reply first: there is one
  * message, so a request in flight would consume the stop reply. */
 static void MGLSubmitterStop(GLcontext context)
@@ -2919,7 +3113,7 @@ static v3d_wait_result gl_FramePresent(GLcontext context)
 	 * named by nothing and are equally safe to release at the next wait.
 	 * Marking only at the submit would strand them until teardown on exactly
 	 * the paths where memory is already under stress. */
-	v3d_texture_parked_mark_submitted();
+	v3d_texture_parked_mark_submitted(&context->device);
 
 	if (!backend->frame_active)
 		return v3d_wait_result_success; /* nothing accumulated -- e.g. mglSwitchDisplay called twice in a row */
@@ -3021,7 +3215,7 @@ static v3d_wait_result gl_FramePresent(GLcontext context)
 		{
 			LoadTileBufferGeneral(backend, v3d_RENDER_TARGET_0, V3D_MEMORY_FORMAT_RASTER, FALSE,
 			                       V3D_DECIMATE_MODE_SAMPLE_0, V3D_OUTPUT_IMAGE_FORMAT_RGBA8,
-			                       FALSE, FALSE, TRUE, backend->scratch_stride, 0, (ULONG)backend->scratch_color_mem.hostptr);
+			                       FALSE, FALSE, MGLV3D_RBSWAP(context), backend->scratch_stride, 0, (ULONG)backend->scratch_color_mem.hostptr);
 			backend->has_scratch_color = FALSE;
 		}
 		else
@@ -3046,7 +3240,7 @@ static v3d_wait_result gl_FramePresent(GLcontext context)
 
 			LoadTileBufferGeneral(backend, v3d_RENDER_TARGET_0, V3D_MEMORY_FORMAT_RASTER, FALSE,
 			                       V3D_DECIMATE_MODE_SAMPLE_0, V3D_OUTPUT_IMAGE_FORMAT_RGBA8,
-			                       FALSE, FALSE, TRUE, loadStride, 0, loadBase);
+			                       FALSE, FALSE, MGLV3D_RBSWAP(context), loadStride, 0, loadBase);
 		}
 	}
 	if (!clearDepth)
@@ -3087,7 +3281,7 @@ static v3d_wait_result gl_FramePresent(GLcontext context)
 	{
 		StoreTileBufferGeneral(backend, v3d_RENDER_TARGET_0, V3D_MEMORY_FORMAT_RASTER, FALSE,
 		                        V3D_DITHER_MODE_NONE, V3D_DECIMATE_MODE_SAMPLE_0, V3D_OUTPUT_IMAGE_FORMAT_RGBA8,
-		                        FALSE, FALSE, TRUE, backend->scratch_stride, 0, (ULONG)backend->scratch_color_mem.hostptr);
+		                        FALSE, FALSE, MGLV3D_RBSWAP(context), backend->scratch_stride, 0, (ULONG)backend->scratch_color_mem.hostptr);
 		/* has_scratch_color is NOT set here -- the CL buffer overflow check
 		 * further down can still drop this whole frame before it's ever
 		 * actually submitted to the GPU, in which case scratch_color_mem
@@ -3108,7 +3302,7 @@ static v3d_wait_result gl_FramePresent(GLcontext context)
 		StoreTileBufferGeneral(backend, v3d_RENDER_TARGET_0, V3D_MEMORY_FORMAT_RASTER, FALSE,
 		                        context->Dither_State ? V3D_DITHER_MODE_RGBA : V3D_DITHER_MODE_NONE,
 		                        V3D_DECIMATE_MODE_SAMPLE_0, V3D_OUTPUT_IMAGE_FORMAT_RGBA8,
-		                        FALSE, FALSE, TRUE, context->bprow, 0, context->vmembase);
+		                        FALSE, FALSE, MGLV3D_RBSWAP(context), context->bprow, 0, context->vmembase);
 	}
 
 	/* Skip the depth store when nothing can read it back. It exists only to
@@ -4170,14 +4364,41 @@ void MGLSwitchDisplay(GLcontext context)
 	if (context->ExternalBitMap)
 		return;
 
-	/* Windowed mode: unchanged from the original -- real AmigaOS/CGX
-	 * ClipBlit, no Warp3D coupling. */
-	ClipBlit(context->v3dRastPort,0,0,
-		context->v3dWindow->RPort, context->v3dWindow->BorderLeft,
-		context->v3dWindow->BorderTop,
-		context->v3dWindow->Width-context->v3dWindow->BorderLeft-context->v3dWindow->BorderRight,
-		context->v3dWindow->Height-context->v3dWindow->BorderTop-context->v3dWindow->BorderBottom,
-		0xC0);
+	/* Windowed mode: the original's ClipBlit, with two corrections.
+	 *
+	 * NEVER WIDER THAN THE RENDER TARGET. The size used to be the window's
+	 * CURRENT inner area, while the off-screen bitmap keeps the size it had
+	 * at create (MGLResizeContext leaves window contexts alone). A window
+	 * the user or the program enlarged made ClipBlit read past the bitmap
+	 * into whatever memory follows it. Clamped to the context's own size,
+	 * the area beyond it is simply left to the window.
+	 *
+	 * A GIMMEZEROZERO WINDOW'S RastPort IS ALREADY THE INNER AREA, so its
+	 * origin is (0,0); the border offsets put the picture down and to the
+	 * right and cut its far edges off. */
+	{
+		struct Window *win = context->v3dWindow;
+		LONG dx, dy, w, h;
+
+		if (win->Flags & WFLG_GIMMEZEROZERO)
+		{
+			dx = 0;
+			dy = 0;
+		}
+		else
+		{
+			dx = win->BorderLeft;
+			dy = win->BorderTop;
+		}
+		w = win->Width  - win->BorderLeft - win->BorderRight;
+		h = win->Height - win->BorderTop  - win->BorderBottom;
+		if (w > (LONG)context->backend.width)
+			w = (LONG)context->backend.width;
+		if (h > (LONG)context->backend.height)
+			h = (LONG)context->backend.height;
+		if (w > 0 && h > 0)
+			ClipBlit(context->v3dRastPort, 0, 0, win->RPort, dx, dy, w, h, 0xC0);
+	}
 }
 
 
@@ -4186,6 +4407,7 @@ void MGLSwitchDisplay(GLcontext context)
 
 extern void FreeMtex();
 extern GLboolean AllocMtex(int size);
+
 
 GLboolean MGLInitContext(GLcontext context)
 {
@@ -4606,6 +4828,9 @@ GLboolean MGLInitContext(GLcontext context)
 
 	D(("MGLInitContext: exit OK\n"));
 
+	context->LiveCounted = GL_TRUE;
+	s_live_contexts++;
+
 	return GL_TRUE;
 }
 
@@ -4904,12 +5129,28 @@ void MGLDeleteContext(GLcontext context)
 		extern void d_FreeWire(void);
 		extern void dl_FreeAll(void);
 
-		d_FreeSeq();
-		d_FreeWire();
+		if (context->LiveCounted)
+		{
+			context->LiveCounted = GL_FALSE;
+			if (s_live_contexts > 0)
+				s_live_contexts--;
+		}
+		/* The display lists are this context's (it is the running one here:
+		 * dlist.c's state travels with the context, draw.c
+		 * mglv3d_ContextSwitch). The vertex-number table and the wireframe
+		 * buffer are shared by every context: only the last one takes them
+		 * along. */
 		dl_FreeAll();
+		if (s_live_contexts == 0)
+		{
+			d_FreeSeq();
+			d_FreeWire();
+		}
 	}
 
+	/* Zeroed with the free: mglTexMemStat below walks the table. */
 	if (context->textureObjects) free(context->textureObjects);
+	context->textureObjects = NULL;
 
 	if (context->GeneratedTextures) free (context->GeneratedTextures);
 
@@ -4921,14 +5162,18 @@ void MGLDeleteContext(GLcontext context)
 	{
 		extern void tex_ResetStats(void);
 
-		/* A non-zero current here is texture memory this context never gave
-		 * back. The counters are file statics, so they are reset too: in the
-		 * resident library the next program would inherit this one's peak. */
+		/* A non-zero current here is texture memory not given back -- this
+		 * context's or, with several contexts alive, the others' too (the
+		 * counters are the library's). The counters are file statics, so they are reset too: in the
+		 * resident library the next program would inherit this one's peak --
+		 * but only with the last context, since they count every context's
+		 * textures. */
 		MGLTexMemStat(context, &current, &peak);
 		if (current != 0)
 			D(("Warning: %ld bytes of texture memory still charged at context delete\n",
 			       (long)current));
-		tex_ResetStats();
+		if (s_live_contexts == 0)
+			tex_ResetStats();
 	}
 
 	/*
@@ -5041,6 +5286,16 @@ void MGLSetState(GLcontext context, const GLenum cap, const GLboolean flag)
 			break;
 		case GL_SHARED_TEXTURE_PALETTE_EXT:
 			context->SharedTexturePalette_State = flag;
+			break;
+		/* Accepted and stored; nothing to drive (see context.h). Games enable
+		 * GL_NORMALIZE for scaled models and GL_LINE_SMOOTH for nicer lines
+		 * as a matter of course; refusing them set GL_INVALID_ENUM, which a
+		 * client that checks glGetError takes as fatal. */
+		case GL_NORMALIZE:
+			context->Normalize_State = flag;
+			break;
+		case GL_LINE_SMOOTH:
+			context->LineSmooth_State = flag;
 			break;
 
 		/* Lighting. The fold has to be redone on BOTH of these, not just on the

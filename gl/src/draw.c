@@ -176,6 +176,10 @@ void d_DrawFlat	         (GLcontext);
 void d_DrawWireframe     (GLcontext, int);   /* glPolygonMode GL_LINE/GL_POINT */
 static void d_DrawWireframeLocked(GLcontext, int, GLenum, const GLvoid *, int);
 
+/* Non-zero while a vertex-array draw transforms and packs its gathered
+ * vertices (defined further down, with its values). */
+extern int g_mglv3d_vb_gather;
+
 /*
  * glPolygonMode, tested at the top of each polygon d_Draw*. Both faces must
  * agree: there is one decomposition, and a front mode differing from the back
@@ -331,7 +335,8 @@ void v_GenTexCoords(GLcontext context, int vertex)
 	ul = 1.0f / ul;
 	ux = ex * ul; uy = ey * ul; uz = ez * ul;
 
-	nbp = (context->NormalBufferPointer > 0) ? (int)vert->normal : 0;
+	/* An array draw's gathered normals too -- see d_PackNormal3. */
+	nbp = (context->NormalBufferPointer > 0 || g_mglv3d_vb_gather) ? (int)vert->normal : 0;
 
 	#define nrm(c) (context->NormalBuffer[nbp].c)
 	#define b(x) (context->InvRot[x])
@@ -648,7 +653,7 @@ void FreeMtex(void)
  * The selectors below pick a shader by this index, so the address is one
  * table read and no shift.
  */
-static const UBYTE g_shader_variant[V3D_MAX_SHADER_VARIANTS] =
+static const UBYTE g_shader_variant[] =
 {
 	V3D_SHADER_VARIANT_VERTEX_TEXTURED,                        /*   0 */
 	V3D_SHADER_VARIANT_COORDINATE_TEXTURED,                    /*   1 */
@@ -747,7 +752,38 @@ static const UBYTE g_shader_variant[V3D_MAX_SHADER_VARIANTS] =
 	V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_SMOOTH_ENVBLEND,         /*  94 */
 	V3D_SHADER_VARIANT_VERTEX_BESWAP,                             /*  95 */
 	V3D_SHADER_VARIANT_COORDINATE_BESWAP,                         /*  96 */
+	V3D_SHADER_VARIANT_FRAGMENT_MULTITEXTURE_ADD,                 /*  97 */
+	V3D_SHADER_VARIANT_FRAGMENT_MULTITEXTURE_ADD_FOG,             /*  98 */
+	V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_COLORMOD_ENVDECAL,       /*  99 */
+	V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_SMOOTH_ENVDECAL,         /* 100 */
+	V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_ENVADD_ALPHATEST,        /* 101 */
+	V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_ENVADD_ALPHATEST_GREATER,  /* 102 */
+	V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_ENVADD_ALPHATEST_LESS,   /* 103 */
+	V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_ENVADD_ALPHATEST_EQUAL,  /* 104 */
+	V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_ENVADD_ALPHATEST_LEQUAL, /* 105 */
+	V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_ENVADD_ALPHATEST_NOTEQUAL, /* 106 */
+	V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_ENVADD_ALPHATEST_NEVER,  /* 107 */
+	V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_SMOOTH_ENVADD_ALPHATEST, /* 108 */
+	V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_SMOOTH_ENVADD_ALPHATEST_GREATER,  /* 109 */
+	V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_SMOOTH_ENVADD_ALPHATEST_LESS,     /* 110 */
+	V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_SMOOTH_ENVADD_ALPHATEST_EQUAL,    /* 111 */
+	V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_SMOOTH_ENVADD_ALPHATEST_LEQUAL,   /* 112 */
+	V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_SMOOTH_ENVADD_ALPHATEST_NOTEQUAL, /* 113 */
+	V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_SMOOTH_ENVADD_ALPHATEST_NEVER,    /* 114 */
 };
+
+/* EXACTLY ONE ENTRY PER VARIANT, checked by the compiler: a table one short
+ * would leave a zero (slot 0's shader uploaded twice and selected in its
+ * place), one long would write past g_shader_offset. An array of negative
+ * size is the C89 way to stop the build on a false condition. */
+typedef char g_shader_variant_count_check[(sizeof(g_shader_variant) == V3D_MAX_SHADER_VARIANTS) ? 1 : -1];
+
+/* FROM THE BYTE-SWAP PAIR ON, SLOT n HOLDS VARIANT n (only slots 3..8 are
+ * permuted), so the selectors name the appended shaders by their enum value
+ * instead of a slot number: a number written for one order of appends points
+ * at another shader once a second append lands first, a name cannot.
+ * gl_EnsureShaders checks the correspondence once, before anything uses it. */
+#define V3D_SLOT(variant) (variant)
 
 static ULONG g_shader_offset[V3D_MAX_SHADER_VARIANTS];   /* byte offset of each shader */
 
@@ -767,6 +803,15 @@ static int gl_EnsureShaders(GLcontext context)
 		D(("gl_EnsureShaders: v3d_assemble_builtin_shaders failed\n"));
 		return -1;
 	}
+
+	/* See V3D_SLOT: a table whose appended entries are out of enum order
+	 * would select wrong shaders everywhere; refuse it here, once. */
+	for (i = V3D_SHADER_VARIANT_VERTEX_BESWAP; i < V3D_MAX_SHADER_VARIANTS; i++)
+		if (g_shader_variant[i] != i)
+		{
+			E(("gl_EnsureShaders: shader slot %ld does not hold variant %ld\n", (LONG)i, (LONG)i));
+			return -1;
+		}
 
 	/*
 	 * THE LAYOUT IS COMPUTED, NOT LITERAL. The shaders are laid end to end and
@@ -1592,7 +1637,7 @@ static inline void d_PackPos3(FLOAT* p, const MGLVertex* v)
  * WHICH SLOT. Exactly draw.c's texgen rule, and getting this wrong throws away
  * the most common way an application sets a normal:
  *
- *     nbp = (NormalBufferPointer > 0) ? v->normal : 0
+ *     nbp = (NormalBufferPointer > 0 || g_mglv3d_vb_gather) ? v->normal : 0
  *
  * SLOT 0 IS NOT A FALLBACK, IT IS THE CURRENT NORMAL. GLBegin copies the last
  * pushed normal down into slot 0 and then rewinds the pointer to 0
@@ -1621,9 +1666,16 @@ static inline void d_PackPos3(FLOAT* p, const MGLVertex* v)
  * in every shipping game that never calls glNormal3f, and changing it would alter
  * their output.
  */
+/* ARRAY DRAWS READ THEIR OWN SLOT TOO. The gathers (GatherVertexFromArray,
+ * GatherVertexFromIndex) store each vertex's GL_NORMAL_ARRAY normal at
+ * NormalBuffer[dstIndex] and set v->normal = dstIndex -- or 0, the current
+ * normal, without the array. But NormalBufferPointer counts IMMEDIATE-mode
+ * normals and glBegin rewinds it, so in an array draw it is 0, and testing it
+ * alone sent every array vertex to slot 0: each glDrawArrays/glDrawElements
+ * was lit with its FIRST vertex's normal, flat. */
 static inline void d_PackNormal3(FLOAT* p, const MGLVertex* v, const GLcontext context)
 {
-	int              nbp = (context->NormalBufferPointer > 0) ? (int)v->normal : 0;
+	int              nbp = (context->NormalBufferPointer > 0 || g_mglv3d_vb_gather) ? (int)v->normal : 0;
 	const MGLNormal* n   = &context->NormalBuffer[nbp];
 
 	if (nbp == 0 && n->x == 0.0f && n->y == 0.0f && n->z == 0.0f)
@@ -1736,6 +1788,11 @@ int mglv3d_direct_shape(GLcontext context)
 	GLboolean textured, smooth;
 
 	if (context->Lighting_State)
+		return 0;
+
+	/* glPolygonMode GL_LINE/GL_POINT: d_DrawWireframeLocked builds its edges
+	 * from the GATHERED vertex buffer, which this path never fills. */
+	if (WIREFRAME_WANTED(context))
 		return 0;
 
 	/* bound_tex, including the incomplete-texture rule: glBindTexture creates
@@ -2334,6 +2391,11 @@ typedef struct
 
 #pragma pack(pop)
 
+/* Transform-feedback dedup (gl_EmitPrimitiveV3DExOne), at file scope so
+ * mglv3d_ContextSwitch can force a re-emit. */
+static v3d_u32 s_tf_gen  = 0xFFFFFFFFUL;
+static int     s_tf_prim = -1;
+
 static d_srec_key     s_srec;
 static ULONG          s_srec_tpl[D_SR_MAXWORDS];
 static d_defattr_memo s_defattr;
@@ -2480,7 +2542,7 @@ static __attribute__((noinline)) void d_ClipRectCompute(GLcontext context, UWORD
 }
 
 
-static void gl_EmitPrimitiveV3DEx(GLcontext context, int* indices, int count, UBYTE primType, GLboolean use_clip_space, int chunk_size, const mglv3d_indexed_draw *ix)
+static void gl_EmitPrimitiveV3DExOne(GLcontext context, int* indices, int count, UBYTE primType, GLboolean use_clip_space, int chunk_size, const mglv3d_indexed_draw *ix)
 {
 	V3DContext* backend = &context->backend;
 	UWORD* idxbuf = NULL;
@@ -2563,6 +2625,7 @@ static void gl_EmitPrimitiveV3DEx(GLcontext context, int* indices, int count, UB
 	GLboolean replace_white;
 	GLboolean env_add;
 	GLboolean env_blend;
+	GLboolean env_decal;
 	GLboolean clipspace_combined;
 	GLboolean clipspace_multitextured;
 	GLboolean lit;
@@ -2689,7 +2752,7 @@ static void gl_EmitPrimitiveV3DEx(GLcontext context, int* indices, int count, UB
 	 * texenv_mode instead would make the unit's combine change with every
 	 * bind, which GL 1.1 3.8.9 forbids.
 	 *
-	 * A multitextured draw always takes the plain MODULATE/DECAL/REPLACE
+	 * A multitextured draw always takes the plain MODULATE/DECAL/REPLACE/ADD
 	 * combine shader. There is no software-blend counterpart reading the tile
 	 * buffer via `ldtlb` and blending in the shader: the fixed-function
 	 * hardware blend (`be`, gl_EmitCullBlendState) is the single source of
@@ -2710,6 +2773,15 @@ static void gl_EmitPrimitiveV3DEx(GLcontext context, int* indices, int count, UB
 				multitex_env = 1;
 			else if (context->TexEnv[1] == GL_REPLACE)
 				multitex_env = 2;
+			/* GL_ADD on unit 1: C = C0 + C1. Not under lighting -- the lit
+			 * multitexture shaders have no GL_ADD twin, and a lit draw keeps
+			 * its lighting (as MODULATE, as before) rather than lose it --
+			 * and not for an alpha-only texture, whose white texels would
+			 * saturate where GL_MODULATE gives GL's own answer (see
+			 * V3DTexture.alpha_only). */
+			else if (context->TexEnv[1] == GL_ADD && !context->Lighting_State
+			         && !bound_tex2->alpha_only)
+				multitex_env = 3;
 		}
 	}
 
@@ -3084,33 +3156,96 @@ static void gl_EmitPrimitiveV3DEx(GLcontext context, int* indices, int count, UB
 	 * read. Per-draw dispatch terms are measurable fps on this renderer, and
 	 * every draw in every game arrives here with GL_MODULATE.
 	 *
-	 * GL_REPLACE and GL_DECAL need no shader: white as the primary colour makes
-	 * the modulate the textured shaders already compute into the identity.
-	 * GL_ADD and GL_BLEND are different arithmetic and have their own, for the
-	 * two base shapes only -- `combined` and the terminal flat-textured case.
-	 * Fog, alpha test, lighting, smooth points and multitexture each dispatch
-	 * into a family with no GL_ADD or GL_BLEND member, so such a draw renders
-	 * GL_MODULATE and says so once per run. */
+	 * GL_REPLACE needs no shader, nor GL_DECAL with a texture without alpha:
+	 * white as the primary colour makes the modulate the textured shaders
+	 * already compute into the identity. GL_ADD, GL_BLEND and GL_DECAL with
+	 * alpha are different arithmetic and have their own, for the two base
+	 * shapes only -- `combined` and the terminal flat-textured case -- and so
+	 * has GL_ADD for those two under the alpha test (ENVADD_ALPHATEST). Fog,
+	 * any other alpha test, lighting, smooth points and multitexture each
+	 * dispatch into a family with none of those, so such a draw renders GL_ADD
+	 * and GL_BLEND as GL_MODULATE, saying so once per run, and GL_DECAL as
+	 * GL_REPLACE. */
 	replace_white = GL_FALSE;
 	env_add       = GL_FALSE;
 	env_blend     = GL_FALSE;
+	env_decal     = GL_FALSE;
 	if (bound_tex)
 	{
 		GLenum e0 = context->TexEnv[0];
 
 		switch (e0)
 		{
-			case GL_REPLACE:
 			case GL_DECAL:
+				/* DECAL is REPLACE only for a texture without alpha. With
+				 * alpha it blends the texel over the fragment colour by the
+				 * texel's alpha (GL 1.1 table 3.11), and drawing it as
+				 * REPLACE put the texel's colour everywhere -- a clear texel
+				 * included. Its own shaders (the ENVDECAL pair) for the two
+				 * base shapes, as GL_ADD; anything else stays on the old
+				 * path. Formats for which GL leaves DECAL undefined
+				 * (LUMINANCE, LUMINANCE_ALPHA, ALPHA) take this blend too. */
+				if (!bound_tex->no_alpha && !fog && !alphatest && !smooth_alphatest
+				    && !lit && !smooth_point && !multitextured)
+				{
+					env_decal = GL_TRUE;
+					break;
+				}
+				replace_white = GL_TRUE;
+				break;
+
+			case GL_REPLACE:
 				replace_white = GL_TRUE;
 				break;
 
 			case GL_ADD:
 			case GL_BLEND:
+				/* GL_ADD under the alpha test, textured (Zod's hit flash:
+				 * GL_FLAT, glColor4ub, GL_ALPHA_TEST GL_GREATER 0): the alpha-
+				 * test shader of the same compare function with the GL_ADD
+				 * combine (the ENVADD_ALPHATEST variants, flat and smooth).
+				 * Same uniform stream as the alpha-test family of the shape
+				 * (flat: the four colour words, the threshold, the TLB word;
+				 * smooth: the threshold and the TLB word), so only the shader
+				 * changes. Not for an alpha-only texture, which stays
+				 * GL_MODULATE under GL_ADD (V3DTexture.alpha_only). */
+				if (e0 == GL_ADD && !bound_tex->alpha_only && smooth_alphatest && !fog && !lit
+				    && !smooth_point && !multitextured)
+				{
+					switch (smooth_alphatest_code_offset)
+					{
+						case 21: smooth_alphatest_code_offset = V3D_SLOT(V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_SMOOTH_ENVADD_ALPHATEST_GREATER); break;   /* GREATER */
+						case 28: smooth_alphatest_code_offset = V3D_SLOT(V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_SMOOTH_ENVADD_ALPHATEST_LESS); break;   /* LESS */
+						case 31: smooth_alphatest_code_offset = V3D_SLOT(V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_SMOOTH_ENVADD_ALPHATEST_EQUAL); break;   /* EQUAL */
+						case 34: smooth_alphatest_code_offset = V3D_SLOT(V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_SMOOTH_ENVADD_ALPHATEST_LEQUAL); break;   /* LEQUAL */
+						case 37: smooth_alphatest_code_offset = V3D_SLOT(V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_SMOOTH_ENVADD_ALPHATEST_NOTEQUAL); break;   /* NOTEQUAL */
+						case 25: smooth_alphatest_code_offset = V3D_SLOT(V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_SMOOTH_ENVADD_ALPHATEST_NEVER); break;   /* NEVER */
+						default: smooth_alphatest_code_offset = V3D_SLOT(V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_SMOOTH_ENVADD_ALPHATEST); break;   /* GEQUAL */
+					}
+					break;
+				}
+				if (e0 == GL_ADD && !bound_tex->alpha_only && alphatest && textured && !fog && !lit
+				    && !smooth_point && !multitextured)
+				{
+					switch (alphatest_code_offset)
+					{
+						case 19: alphatest_code_offset = V3D_SLOT(V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_ENVADD_ALPHATEST_GREATER); break;   /* GREATER */
+						case 27: alphatest_code_offset = V3D_SLOT(V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_ENVADD_ALPHATEST_LESS); break;   /* LESS */
+						case 30: alphatest_code_offset = V3D_SLOT(V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_ENVADD_ALPHATEST_EQUAL); break;   /* EQUAL */
+						case 33: alphatest_code_offset = V3D_SLOT(V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_ENVADD_ALPHATEST_LEQUAL); break;   /* LEQUAL */
+						case 36: alphatest_code_offset = V3D_SLOT(V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_ENVADD_ALPHATEST_NOTEQUAL); break;   /* NOTEQUAL */
+						case 24: alphatest_code_offset = V3D_SLOT(V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_ENVADD_ALPHATEST_NEVER); break;   /* NEVER */
+						default: alphatest_code_offset = V3D_SLOT(V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_ENVADD_ALPHATEST); break;   /* GEQUAL */
+					}
+					break;
+				}
 				if (!fog && !alphatest && !smooth_alphatest && !lit
 				    && !smooth_point && !multitextured)
 				{
-					if (e0 == GL_ADD) env_add   = GL_TRUE;
+					/* An alpha-only texture stays GL_MODULATE under GL_ADD:
+					 * its white texels would saturate, MODULATE gives GL's
+					 * C = Cf (V3DTexture.alpha_only). */
+					if (e0 == GL_ADD) env_add   = bound_tex->alpha_only ? GL_FALSE : GL_TRUE;
 					else              env_blend = GL_TRUE;
 				}
 				else if (!s_texenv_excl_said)
@@ -4448,6 +4583,11 @@ static void gl_EmitPrimitiveV3DEx(GLcontext context, int* indices, int count, UB
 		swap_float32_into(&tail[8],  a(31)); swap_float32_into(&tail[9],  a(32));
 		swap_float32_into(&tail[10], a(33)); swap_float32_into(&tail[11], a(34));
 		#undef a
+		/* The back pass of a two-sided draw: normals flipped (see
+		 * gl_EmitPrimitiveV3DEx). */
+		if (context->LitBackPass)
+			for (k = 0; k < 9; k++)
+				it[k] = -it[k];
 		for (k = 0; k < 9; k++)
 			swap_float32_into(&tail[12 + k], it[k]);
 		swap_float32_into(&tail[21], lx);
@@ -4583,8 +4723,8 @@ static void gl_EmitPrimitiveV3DEx(GLcontext context, int* indices, int count, UB
 	beswap = direct && (g_mglv3d_beswap != 0) && (vex_code_offset == 0);
 	if (beswap)
 		vex_code_offset = 95;
-	/* multitextured's own frag_code_offset is a 3-way dispatch on multitex_env,
-	 * which selects the combine mode. */
+	/* multitextured's own frag_code_offset is a 4-way dispatch on multitex_env,
+	 * which selects the combine mode (MODULATE, DECAL, REPLACE, ADD). */
 	/* SMOOTH FOG ARMS FIRST. smooth_alphatest and combined are the first two
 	 * shape arms of the chain below, so a fogged smooth draw would be
 	 * swallowed by them and lose its fog. Both of those require textured, so
@@ -4643,8 +4783,9 @@ static void gl_EmitPrimitiveV3DEx(GLcontext context, int* indices, int count, UB
 	/* THE ENVIRONMENT ARM, ahead of everything: 93/94 for a combined draw and
 	 * 91/92 for the flat one. False for every draw in every game, so the chain
 	 * below is reached through a single comparison. */
-	frag_code_offset = (env_add || env_blend)
-	                   ? (combined ? (env_add ? 93 : 94) : (env_add ? 91 : 92)) :
+	frag_code_offset = (env_add || env_blend || env_decal)
+	                   ? (combined ? (env_add ? 93 : (env_decal ? V3D_SLOT(V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_SMOOTH_ENVDECAL) : 94))
+	                               : (env_add ? 91 : (env_decal ? V3D_SLOT(V3D_SHADER_VARIANT_FRAGMENT_TEXTURED_COLORMOD_ENVDECAL) : 92))) :
 	                   lit ? (multitextured ? 86 :
 	                          smooth_point ? (textured ? 69 : 67) :
 	                          lit_alphatest ? lit_alphatest_code_offset :
@@ -4667,9 +4808,9 @@ static void gl_EmitPrimitiveV3DEx(GLcontext context, int* indices, int count, UB
 	                     * the fog is silently dropped. Only the non-blending env
 	                     * modes reach it. */
 	                    ((fog && multitextured) ?
-	                        (multitex_env == 1 ? 62 : (multitex_env == 2 ? 63 : 61)) :
+	                        (multitex_env == 1 ? 62 : (multitex_env == 2 ? 63 : (multitex_env == 3 ? V3D_SLOT(V3D_SHADER_VARIANT_FRAGMENT_MULTITEXTURE_ADD_FOG) : 61))) :
 	                    (multitextured ?
-	                        (multitex_env == 1 ? 16 : (multitex_env == 2 ? 17 : 12)) :
+	                        (multitex_env == 1 ? 16 : (multitex_env == 2 ? 17 : (multitex_env == 3 ? V3D_SLOT(V3D_SHADER_VARIANT_FRAGMENT_MULTITEXTURE_ADD) : 12))) :
 	                    /* Combined arm FIRST: it must be tested ahead of both
 	                     * single-feature arms, or the `alphatest` arm below would
 	                     * swallow the case and drop the fog. fog_alphatest_code_offset
@@ -4944,9 +5085,6 @@ static void gl_EmitPrimitiveV3DEx(GLcontext context, int* indices, int count, UB
 	 * gl_EnsureDrawState. */
 	{
 		extern v3d_u32 g_v3d_cl_generation;
-		static v3d_u32 s_tf_gen  = 0xFFFFFFFFUL;
-		static int     s_tf_prim = -1;
-
 		if (s_tf_gen != g_v3d_cl_generation)
 		{
 			s_tf_gen  = g_v3d_cl_generation;
@@ -5014,6 +5152,128 @@ static void gl_EmitPrimitiveV3DEx(GLcontext context, int* indices, int count, UB
 			d_VertexArrayPrims(backend, primType, (ULONG)chunk_size, (ULONG)i);
 		}
 	}
+}
+
+/*
+ * GL_LIGHT_MODEL_TWO_SIDE. GL lights a back face with the BACK material and its
+ * normal flipped. The lit vertex shaders cannot tell a back face from a front
+ * one, so a lit two-sided triangle draw goes out twice, partitioned by culling
+ * so that every face is still drawn exactly once:
+ *   1. front faces (cull GL_BACK) with the front material, as before;
+ *   2. back faces (cull GL_FRONT) with the back material swapped in and
+ *      LitBackPass set, which negates the normal matrix in the lit uniform
+ *      tail -- the normals flip in the shader, array draws and direct records
+ *      included.
+ * Culling already on picks the one pass it leaves; GL_FRONT_AND_BACK draws
+ * nothing either way. GL_COLOR_MATERIAL follows its face. Points and lines
+ * have no facing and keep the front material (GL's rule), clip-space draws are
+ * never lit, and an unlit draw loses nothing: the two culled passes together
+ * are the whole draw. The cost is a second emit and two folds, for two-sided
+ * draws only -- every game without GL_LIGHT_MODEL_TWO_SIDE takes the first
+ * test out, and a draw the emitter renders unlit anyway is not split. Order:
+ * within this draw, all front faces come before the back faces, or all back
+ * faces first under blending (see the loop), which only overlapping faces of
+ * one draw can show.
+ */
+/* The emitter's own `lit` gate, asked before the split: lighting on, and a
+ * multitextured draw only without fog and with unit 1 in a modulating combine
+ * (gl_EmitPrimitiveV3DExOne renders the others unlit, so two passes would
+ * draw the same picture twice). The same texture tests as the emitter's
+ * bound_tex/bound_tex2. Clip space is tested by the caller. */
+static GLboolean d_DrawIsLit(GLcontext context)
+{
+	V3DTexture *t0, *t1;
+
+	if (!context->Lighting_State)
+		return GL_FALSE;
+	t0 = (context->Texture2D_State[0] == GL_TRUE)
+	     ? context->textureObjects[context->CurrentBinding] : NULL;
+	t1 = (context->Texture2D_State[1] == GL_TRUE)
+	     ? context->textureObjects[context->VirtualBinding] : NULL;
+	if (t0 == NULL || t0->width == 0 || t1 == NULL || t1->width == 0)
+		return GL_TRUE;
+	return (!context->backend.fog_enable
+	        && context->TexEnv[1] != GL_DECAL && context->TexEnv[1] != GL_REPLACE)
+	       ? GL_TRUE : GL_FALSE;
+}
+
+static void gl_EmitPrimitiveV3DEx(GLcontext context, int* indices, int count, UBYTE primType, GLboolean use_clip_space, int chunk_size, const mglv3d_indexed_draw *ix)
+{
+	extern void light_Fold(GLcontext context);
+	extern int  light_FaceMask(GLenum face);
+	GLboolean cull_on, cm_on;
+	GLenum    cull_face;
+	int       cm_mask, pass;
+
+	if (!(context->LightModelTwoSide && !use_clip_space
+	      && (primType == V3D_PRIM_TRIANGLES || primType == V3D_PRIM_TRIANGLEFAN
+	          || primType == V3D_PRIM_TRIANGLESTRIP)
+	      && d_DrawIsLit(context)))
+	{
+		gl_EmitPrimitiveV3DExOne(context, indices, count, primType, use_clip_space, chunk_size, ix);
+		return;
+	}
+
+	cull_on   = context->CullFace_State;
+	cull_face = context->CurrentCullFace;
+	if (cull_on && cull_face == GL_FRONT_AND_BACK)
+		return;
+	cm_on   = context->ColorMaterial_State;
+	cm_mask = light_FaceMask(context->ColorMaterialFace);
+
+	/* Front faces first, for early depth rejection -- except under blending,
+	 * where the back faces go first: for the translucent closed or folded
+	 * surfaces two-sided lighting is used for, the far side is the back side,
+	 * and drawing it first is what submission order would mostly have given. */
+	for (pass = 0; pass < 2; pass++)
+	{
+		GLboolean back = context->Blend_State ? (pass == 0) : (pass == 1);
+
+		if (!back && (!cull_on || cull_face == GL_BACK))
+		{
+			GLboolean cm_off = (cm_on && !(cm_mask & 1)) ? GL_TRUE : GL_FALSE;
+
+			context->CullFace_State  = GL_TRUE;
+			context->CurrentCullFace = GL_BACK;
+			if (cm_off)
+			{
+				context->ColorMaterial_State = GL_FALSE;
+				context->LightSerial++;
+				light_Fold(context);
+			}
+			gl_EmitPrimitiveV3DExOne(context, indices, count, primType, use_clip_space, chunk_size, ix);
+			if (cm_off)
+			{
+				context->ColorMaterial_State = cm_on;
+				context->LightSerial++;
+				light_Fold(context);
+			}
+		}
+
+		if (back && (!cull_on || cull_face == GL_FRONT))
+		{
+			MGLMaterial front = context->Material;
+
+			context->CullFace_State      = GL_TRUE;
+			context->CurrentCullFace     = GL_FRONT;
+			context->Material            = context->BackMaterial;
+			context->ColorMaterial_State = (cm_on && (cm_mask & 2)) ? GL_TRUE : GL_FALSE;
+			context->LitBackPass         = GL_TRUE;
+			context->LightSerial++;
+			light_Fold(context);
+
+			gl_EmitPrimitiveV3DExOne(context, indices, count, primType, use_clip_space, chunk_size, ix);
+
+			context->LitBackPass         = GL_FALSE;
+			context->Material            = front;
+			context->ColorMaterial_State = cm_on;
+			context->LightSerial++;
+			light_Fold(context);
+		}
+	}
+
+	context->CullFace_State  = cull_on;
+	context->CurrentCullFace = cull_face;
 }
 
 static void gl_EmitPrimitiveV3D(GLcontext context, int* indices, int count, UBYTE primType, GLboolean use_clip_space, int chunk_size)
@@ -5102,8 +5362,8 @@ void dh_DrawLine(GLcontext context, MGLPolygon *poly)
  * The vertex numbers 0..VertexBufferSize-1, for every draw below whose index
  * list is just the vertices in order. One glBegin/glEnd may carry up to
  * VertexBufferSize vertices, which the application chooses, so this table is
- * allocated with the vertex buffer, at its size (MGLInitContext), and freed
- * with it (MGLDeleteContext).
+ * allocated with the vertex buffer, at its size (MGLInitContext), regrown
+ * with it (mgl_GrowVertexBuffer), and freed with it (MGLDeleteContext).
  */
 static int *s_seq = NULL;
 static int  s_seq_size = 0;
@@ -5116,16 +5376,26 @@ void d_FreeSeq(void)
 	s_seq_size = 0;
 }
 
+/* The new table is made before the old one goes, so a failure (the vertex
+ * buffer growing, mgl_GrowVertexBuffer) leaves the old table and its size in
+ * place instead of none. */
 GLboolean d_AllocSeq(int size)
 {
-	int i;
+	int  i;
+	int *seq;
 
-	d_FreeSeq();
-	s_seq = malloc(sizeof(int) * size);
-	if (!s_seq)
+	/* ONE TABLE FOR EVERY CONTEXT, so it only grows: a second context with a
+	 * smaller vertex buffer must not shrink the table under the first, whose
+	 * draws number up to its own size (d_SeqCount would clamp them). */
+	if (s_seq != NULL && s_seq_size >= size)
+		return GL_TRUE;
+	seq = malloc(sizeof(int) * size);
+	if (!seq)
 		return GL_FALSE;
 	for (i = 0; i < size; i++)
-		s_seq[i] = i;
+		seq[i] = i;
+	d_FreeSeq();
+	s_seq = seq;
 	s_seq_size = size;
 	return GL_TRUE;
 }
@@ -5318,6 +5588,74 @@ void d_FreeWire(void)
 		free(s_wire);
 	s_wire = NULL;
 	s_wire_pairs = 0;
+}
+
+/*
+ * SEVERAL CONTEXTS: the shell calls this before the first call of a context
+ * other than the one whose calls ran last (under its library lock, so no two
+ * contexts run in the core at once).
+ *
+ * The per-draw memos in this file (s_dd, s_texcache, s_srec, s_defattr, s_vum,
+ * s_rectm, s_colm, s_fogm, s_lockpos, the transform-feedback dedup) remember
+ * what was already written into "the" control list and state buffer. Most are
+ * keyed on g_v3d_cl_generation and the state buffer's start, which differ
+ * between contexts in practice; this makes a stale hit impossible rather than
+ * unlikely. Invalidated, not reset by bumping the generation -- see
+ * gl_InvalidateTexStateCache for why a bump would swallow a re-emit. Each memo
+ * just recomputes on the next draw, and the dedup re-emits its packets.
+ *
+ * ONE RENDER IN FLIGHT, AND IT IS THE RUNNING CONTEXT'S. A fullscreen present
+ * leaves its render running until that context's next frame; the next
+ * context's present would then read the V3D's one render-frame counter while
+ * that render is still going, its wait would succeed on the OTHER context's
+ * completion, and it would unlock its bitmap and recycle parked textures and
+ * spill blocks its own render still reads (and the submit task's interrupt
+ * clear could swallow the other job's out-of-memory bit). So the outgoing
+ * context's render is collected first -- a busy wait plus a release claimed
+ * under Forbid, safe from the calling task. Several contexts lose the
+ * CPU/GPU overlap across a switch; one context loses nothing.
+ *
+ * Values that are per context in meaning but global in storage travel with
+ * the context: the frame number textures are stamped with (renaming decides
+ * on it), the render-wait bound (scaled to the context's size; set by
+ * whichever context was made or resized last), and dlist.c's lists, names
+ * and list being compiled. With to == NULL (before a create) the list state
+ * is left empty.
+ */
+void mglv3d_ContextSwitch(GLcontext from, GLcontext to)
+{
+	extern void dl_SwapContext(GLcontext from, GLcontext to);   /* dlist.c */
+	extern void MGLFlushPendingRender(GLcontext context);        /* context.c */
+	extern v3d_u32 g_v3d_cl_generation;
+	extern v3d_u32 g_v3d_render_timeout_iterations;              /* v3d_submit_timeout.c */
+	int i;
+
+	if (from && from->backend.render_pending)
+		MGLFlushPendingRender(from);
+
+	s_dd.gen = 0xFFFFFFFFUL;
+	for (i = 0; i < D_TEXCACHE_SIZE; i++)
+		s_texcache[i].tex = NULL;
+	s_srec.valid    = 0;
+	s_defattr.valid = 0;
+	s_vum.valid     = 0;
+	s_rectm.valid   = 0;
+	s_colm.valid    = 0;
+	s_fogm.valid    = 0;
+	s_lockpos.buf   = NULL;
+	s_lockpos.gen   = 0xFFFFFFFFUL;
+	s_tf_gen        = g_v3d_cl_generation;   /* "this pass, no primitive yet": */
+	s_tf_prim       = -1;                    /* the next draw re-emits the specs */
+
+	if (from)
+		from->V3DFrameNumber = g_mglv3d_frame_number;
+	if (to)
+	{
+		g_mglv3d_frame_number = (to->V3DFrameNumber != 0) ? to->V3DFrameNumber : 1;
+		g_v3d_render_timeout_iterations =
+			((v3d_u32)to->backend.width * (v3d_u32)to->backend.height) >> 2;
+	}
+	dl_SwapContext(from, to);
 }
 
 /* Room for `pairs` edges of two indices each; grown and kept, like s_seq. */
@@ -5530,11 +5868,16 @@ static void d_DrawWireframeLocked(GLcontext context, int nidx, GLenum type,
 	v_EnsureTransformState(context);
 	d_FrameBegin(context);
 
+	/* `first` is the VERTEX number gathered into slot 0 (the emitter rebases
+	 * every index by it), not a position in the index array: the triangles are
+	 * indices[0..nidx), and slot = index - first. Reading position first + i
+	 * and using the raw index as a slot was right only for a lock from 0 -- with
+	 * any other first it read past the caller's array and joined wrong slots. */
 	for (i = 0; i + 2 < nidx; i += 3)
 	{
-		int a = d_WireIndexAt(type, indices, first + i);
-		int b = d_WireIndexAt(type, indices, first + i + 1);
-		int c = d_WireIndexAt(type, indices, first + i + 2);
+		int a = d_WireIndexAt(type, indices, i) - first;
+		int b = d_WireIndexAt(type, indices, i + 1) - first;
+		int c = d_WireIndexAt(type, indices, i + 2) - first;
 
 		if (d_WireCulled(context, a, b, c))
 			continue;
@@ -5557,6 +5900,13 @@ static void d_DrawWireframeLocked(GLcontext context, int nidx, GLenum type,
 
 	D(("d_DrawWireframeLocked: emitting %ld boundary edges\n", (LONG)w));
 	gl_EmitPrimitiveV3D(context, s_wire, w * 2, V3D_PRIM_LINES, GL_FALSE, w * 2);
+}
+
+/* WIREFRAME_WANTED for the array paths (vertexarray.c, vertexelements.c),
+ * which must keep quads whole when it holds -- see their GL_QUADS branches. */
+int d_WireframeWanted(GLcontext context)
+{
+	return WIREFRAME_WANTED(context) ? 1 : 0;
 }
 
 /*

@@ -816,6 +816,11 @@ struct GLcontext_t
 	GLboolean       PackSwapBytes;
 	GLboolean       PackLsbFirst;
 
+	/* GL_UNPACK_SWAP_BYTES, read only by the wide texel types' conversion
+	 * (texture.c, tex_WideToBytes). Per context: a program's byte order is
+	 * not the next one's, and the block starts cleared (no swap). */
+	GLboolean       UnpackSwapBytes;
+
 	/* TRUE for a render pass that continues a frame after a pass split
 	 * (gl_FrameBegin's force_new_pass branch: a mid-frame colour/depth clear
 	 * or a mid-frame glReadPixels). Such a pass loads the depth its
@@ -900,9 +905,9 @@ struct GLcontext_t
 	MGLLight    Light[MGL_MAX_LIGHTS];
 	MGLMaterial Material;
 
-	/* GL_LIGHT_MODEL_AMBIENT. The other two light-model parameters are stored
-	 * and never acted on -- see the note in gl.h on why two-sided lighting is
-	 * out of reach at this vertex stage. */
+	/* GL_LIGHT_MODEL_AMBIENT, and GL_LIGHT_MODEL_TWO_SIDE, which draw.c's
+	 * two-pass emit reads (see BackMaterial below and the note in gl.h).
+	 * GL_LIGHT_MODEL_LOCAL_VIEWER is stored and never acted on. */
 	GLfloat     LightModelAmbient[4];
 	GLboolean   LightModelTwoSide;
 	GLboolean   LightModelLocalViewer;
@@ -977,7 +982,7 @@ struct GLcontext_t
 	 * ColorMaterialMode is stored as GL's own token so glGet can answer
 	 * GL_COLOR_MATERIAL_PARAMETER with what was set; light_Fold turns it into
 	 * the four selectors below. The face is stored for the same reason and is
-	 * not otherwise read -- there is one material here, not GL's pair.
+	 * read only by draw.c's two-sided emit (see BackMaterial).
 	 *
 	 * THE SECOND FOLD. Every tracked term is LINEAR in the vertex colour, so
 	 * each one folds to K0 + K1 * C with both halves known once the state is
@@ -1116,6 +1121,50 @@ struct GLcontext_t
 
 	/* Throttles the probe below: 24 reads over the bridge is cheap, not free. */
 	int                     hvsProbe;
+
+	/*
+	 * GL_NORMALIZE and GL_LINE_SMOOTH, state only. Normals are always
+	 * normalised by the lighting code and lines are never smoothed, so
+	 * nothing reads these to render; they exist so glEnable/glDisable succeed
+	 * and glIsEnabled/glGet answer what was set. Both start GL_FALSE (the
+	 * context is allocated cleared), as GL 1.1 says.
+	 */
+	GLboolean               Normalize_State;
+	GLboolean               LineSmooth_State;
+
+	/*
+	 * The render target's memory order. FALSE (the default, the context being
+	 * allocated cleared): B,G,R,A -- PIXFMT_BGRA32, every screen this driver
+	 * opens -- so the RGBA8 tile stores and loads run with r_b_swap on. TRUE:
+	 * R,G,B,A (a PIXFMT_RGBA32 bitmap or window), r_b_swap off. Every store,
+	 * load and CPU readback of the colour buffer follows it (vid_TargetOrder).
+	 */
+	GLboolean               TargetRGBA;
+
+	/*
+	 * GL_LIGHT_MODEL_TWO_SIDE. GL has a front and a back material; Material
+	 * above is the FRONT one (and every lit draw's), BackMaterial the back.
+	 * A lit two-sided draw is emitted in two culled passes (draw.c,
+	 * gl_EmitPrimitiveV3DEx): front faces with Material, then back faces with
+	 * BackMaterial swapped in and LitBackPass set, which negates the normal
+	 * matrix in the lit uniform tail -- GL lights a back face with its
+	 * normal flipped. Under blending the back pass goes first.
+	 */
+	MGLMaterial             BackMaterial;
+	GLboolean               LitBackPass;
+
+	/*
+	 * SEVERAL CONTEXTS: values global in storage but per context in meaning,
+	 * saved here while another context runs (draw.c, mglv3d_ContextSwitch):
+	 * the frame number textures are stamped with, and dlist.c's lists, their
+	 * names, the list being compiled and its mode.
+	 */
+	int                     V3DFrameNumber;
+	void *                  DlList;        /* dlist.c's table (dl_list *) */
+	GLuint                  DlNList;
+	GLuint                  DlCompiling;
+	GLenum                  DlMode;
+	GLboolean               LiveCounted;   /* counted in context.c's s_live_contexts */
 
 };
 

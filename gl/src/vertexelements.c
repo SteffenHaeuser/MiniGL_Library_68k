@@ -48,6 +48,8 @@
 
 
 extern void d_DrawTriangles(GLcontext context);
+extern void d_DrawWireframe(GLcontext context, int prim);
+extern int d_WireframeWanted(GLcontext context);
 extern void d_DrawTriangleStrip(GLcontext context);
 extern void d_DrawTriangleFan(GLcontext context);
 extern void d_DrawPoints(GLcontext context);
@@ -487,7 +489,12 @@ DrawLockedRuns(GLcontext context, int n, GLenum type, const GLvoid *indices,
 	 * span < n. The second test bounds the run count: runs tile the span for
 	 * coherent indices, so this keeps them to about eight, and catches
 	 * indices that alternate between distant clusters -- a small span there
-	 * still produces long runs. Both come from a scan already done. */
+	 * still produces long runs. Both come from a scan already done. Indices
+	 * that jump between distant clusters inside that bound can still make
+	 * one run per triangle, each gathering its own span: slow, but drawn. A
+	 * stricter price measured worse on real programs (Quake III's wide locks
+	 * run faster as runs than unlocked, even gathering more than one vertex
+	 * per index), so it is not applied. */
 	if (span >= n || span > 8 * chunk_cap)
 	{
 #ifdef MGLV3D_CHUNK_STATS
@@ -496,6 +503,12 @@ DrawLockedRuns(GLcontext context, int n, GLenum type, const GLvoid *indices,
 		return 0;
 	}
 
+	/* FROM THE FIRST TRIANGLE: the validation scan above ran `i` to n, and
+	 * starting the runs there drew nothing at all and still reported the draw
+	 * done -- every locked glDrawElements whose index span exceeds one gather
+	 * (a lock of more than 1024 vertices, RadeonGL's Landscape terrain)
+	 * vanished. */
+	i = 0;
 	while (i < n)
 	{
 		int lo, hi, j, span, k;
@@ -566,7 +579,8 @@ DrawLockedRuns(GLcontext context, int n, GLenum type, const GLvoid *indices,
 /*
  * GL_TRIANGLES inside a lock, see g_mglv3d_lock_epoch above. Returns 0, having
  * drawn nothing, when the draw does not fit: an index outside the locked
- * range, a locked range larger than the vertex buffer or 16-bit indices, or a
+ * range, a locked range larger than 16-bit indices, a gathered one larger
+ * than the vertex buffer whose index span is too wide for runs (DrawLockedRuns), or a
  * 4-component position (a real w takes the gather path's real-w shaders).
  */
 static int DrawLockedTriangles(GLcontext context, int count, GLenum type, const GLvoid *indices, int chunk_cap)
@@ -859,6 +873,42 @@ void GLDrawElements(GLcontext context, GLenum mode, GLsizei count, GLenum type, 
 	else if (mode == GL_POLYGON)
 	{
 		mode = GL_TRIANGLE_FAN;
+	}
+	else if (mode == GL_QUADS && d_WireframeWanted(context))
+	{
+		/* glPolygonMode GL_LINE / GL_POINT: the quads go to the wireframe
+		 * WHOLE, four vertices each in their own order, as immediate mode's
+		 * d_DrawQuads sends them. Split into triangles first (the branch
+		 * below), d_DrawWireframe saw GL_TRIANGLES and outlined both
+		 * triangles of every quad -- the diagonal included. */
+		int quads = count / 4;
+		int quads_per_chunk = chunk_cap / 4;
+		int q = 0;
+
+		if (quads_per_chunk < 1)
+			return;
+
+		while (q < quads)
+		{
+			int n = quads - q;
+			int i, k, slot = 0;
+
+			if (n > quads_per_chunk)
+				n = quads_per_chunk;
+
+			for (i = 0; i < n; i++)
+				for (k = 0; k < 4; k++)
+				{
+					int e = (q + i) * 4 + k;
+					GatherVertexFromIndex(context, slot++, ReadIndex(type, indices, e),
+					                      fromArrayElement ? e : -1);
+				}
+
+			context->VertexBufferPointer = slot;
+			DRAW_GATHERED(d_DrawWireframe(context, GL_QUADS));
+			q += n;
+		}
+		return;
 	}
 	else if (mode == GL_QUADS)
 	{

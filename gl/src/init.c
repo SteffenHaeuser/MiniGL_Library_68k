@@ -57,6 +57,12 @@ static GLboolean s_opened_gfx       = GL_FALSE;
 static GLboolean s_opened_utility   = GL_FALSE;
 static GLboolean s_opened_cybergfx  = GL_FALSE;
 
+/* TRUE in the shared library: its shell sets it in LibInit, runs MGLInit once
+ * at the first open and MGLTerm at expunge, so nothing inside may terminate
+ * for it (GLUT's teardown, glut.c). FALSE in a static program, which owns
+ * MGLInit and MGLTerm itself. */
+GLboolean mglv3d_SharedLibrary = GL_FALSE;
+
 
 /* Stack-size check: AmigaOS gives each program its stack at LAUNCH time
  * (Shell's current `Stack` setting, or a Workbench icon's STACK=

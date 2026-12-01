@@ -136,16 +136,19 @@ v3d_u32 g_mglv3d_retire_leaks = 0;
  * growths (each doubles the buffer, so they are rare). */
 #define V3D_RETIRE_MAX 32
 typedef struct {
-    v3d_mem mem;
-    v3d_u32 seq;
-    int     is_spill;
+    v3d_mem   mem;
+    v3d_u32   seq;
+    int       is_spill;
+    V3DFrame* owner;     /* the context's frame whose job uses it */
 } v3d_retire_entry;
 
+/* SEVERAL CONTEXTS: the list is shared, its entries are not. Each carries its
+ * context's V3DFrame and that context's job number (V3DFrame.jobs_submitted),
+ * and only that context's own render wait releases it -- a wait proves only
+ * the waiting context's submissions finished, and a teardown frees only the
+ * dying context's blocks. With one context this is the old behaviour. */
 static v3d_retire_entry s_retire[V3D_RETIRE_MAX];
 static int     s_retire_count = 0;
-static v3d_u32 s_build_seq = 1;   /* job the blocks being added now belong to */
-static v3d_u32 s_render_seq = 0;  /* last job whose render was submitted */
-static int     s_job_spills = 0;  /* spills given to the current binning job */
 
 /* A new spill block: 4096-aligned like the tile_alloc pool it extends, and
  * cache-flushed ONCE, over the whole allocation before alignment moves
@@ -180,35 +183,38 @@ void v3d_frame_begin(V3DFrame* frame, v3d_u32 tilesX, v3d_u32 tilesY)
     frame->tilesX = tilesX;
     frame->tilesY = tilesY;
     frame->spill_count = 0;
-    s_job_spills = 0;
+    frame->job_spills = 0;
 }
 
 void v3d_frame_end(V3DDevice* device, V3DFrame* frame)
 {
-    int i;
-    for (i = 0; i < s_retire_count; i++)
+    int i = 0;
+    while (i < s_retire_count)
     {
-        v3d_mem_free(device, &s_retire[i].mem);
+        if (s_retire[i].owner == frame)
+        {
+            v3d_mem_free(device, &s_retire[i].mem);
+            s_retire[i] = s_retire[--s_retire_count];   /* swap-remove; re-test slot i */
+            continue;
+        }
+        i++;
     }
-    s_retire_count = 0;
     for (i = 0; i < frame->spill_count; i++)
     {
         v3d_mem_free(device, &frame->spill_blocks[i]);
     }
     frame->spill_count = 0;
-    s_job_spills = 0;
+    frame->job_spills = 0;
 }
 
 void v3d_frame_binning_job_begin(V3DFrame* frame)
 {
-    (void)frame;
-    s_job_spills = 0;
+    frame->job_spills = 0;
 }
 
 void v3d_frame_render_submitted(V3DFrame* frame)
 {
-    (void)frame;
-    s_render_seq = s_build_seq++;
+    frame->jobs_submitted++;
 }
 
 void v3d_frame_retire(V3DDevice* device, V3DFrame* frame)
@@ -216,7 +222,7 @@ void v3d_frame_retire(V3DDevice* device, V3DFrame* frame)
     int i = 0;
     while (i < s_retire_count)
     {
-        if ((int)(s_retire[i].seq - s_render_seq) <= 0)
+        if (s_retire[i].owner == frame && (int)(s_retire[i].seq - frame->jobs_submitted) <= 0)
         {
             v3d_mem m = s_retire[i].mem;
             int spill = s_retire[i].is_spill;
@@ -236,7 +242,7 @@ v3d_mem* v3d_frame_add_spill_block(V3DDevice* device, V3DFrame* frame)
 {
     v3d_retire_entry* e;
 
-    if (s_job_spills >= V3D_MAX_SPILL_BLOCKS || s_retire_count >= V3D_RETIRE_MAX)
+    if (frame->job_spills >= V3D_MAX_SPILL_BLOCKS || s_retire_count >= V3D_RETIRE_MAX)
     {
         g_mglv3d_bin_spill_fails++;
         return 0;
@@ -252,17 +258,17 @@ v3d_mem* v3d_frame_add_spill_block(V3DDevice* device, V3DFrame* frame)
         g_mglv3d_bin_spill_fails++;
         return 0;
     }
-    e->seq = s_build_seq;
+    e->seq = frame->jobs_submitted + 1;
     e->is_spill = 1;
+    e->owner = frame;
     s_retire_count++;
-    s_job_spills++;
+    frame->job_spills++;
     g_mglv3d_bin_spills++;
     return &e->mem;
 }
 
 void v3d_frame_defer_free(V3DFrame* frame, v3d_mem* mem)
 {
-    (void)frame;
     if (s_retire_count >= V3D_RETIRE_MAX)
     {
         g_mglv3d_retire_leaks++;
@@ -271,7 +277,8 @@ void v3d_frame_defer_free(V3DFrame* frame, v3d_mem* mem)
         return;
     }
     s_retire[s_retire_count].mem = *mem;
-    s_retire[s_retire_count].seq = s_build_seq;
+    s_retire[s_retire_count].seq = frame->jobs_submitted + 1;
     s_retire[s_retire_count].is_spill = 0;
+    s_retire[s_retire_count].owner = frame;
     s_retire_count++;
 }

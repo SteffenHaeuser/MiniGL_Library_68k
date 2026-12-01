@@ -72,6 +72,8 @@
 
 
 extern void d_DrawTriangles(GLcontext context);
+extern void d_DrawWireframe(GLcontext context, int prim);
+extern int d_WireframeWanted(GLcontext context);
 extern void d_DrawTriangleStrip(GLcontext context);
 extern void d_DrawTriangleFan(GLcontext context);
 extern void d_DrawPoints(GLcontext context);
@@ -723,10 +725,10 @@ static __attribute__((noinline)) void GatherVertexFromArray(GLcontext context, i
 	 * 1.1 specifies: the current normal is undefined after a DrawArrays or
 	 * DrawElements that had GL_NORMAL_ARRAY enabled.
 	 *
-	 * Without the array this stays 0 exactly as before, which is what keeps the
-	 * whole feature behind the lit switch: draw.c only reads NormalBuffer when
-	 * its D_SR_LIT shape bit is set, so an unlit array draw pays nothing here
-	 * beyond the branch.
+	 * Without the array this stays 0 exactly as before, so a draw without one
+	 * is unchanged. With it, draw.c's lit packer (d_PackNormal3) and sphere-map
+	 * texgen (v_GenTexCoords) read each gathered vertex's own slot; any other
+	 * draw pays nothing here beyond the copy.
 	 */
 	if ((context->ClientState & GLCS_NORMAL) && context->NormalArrayPointer != NULL)
 	{
@@ -1360,6 +1362,38 @@ void GLDrawArrays(GLcontext context, GLenum mode, GLint first, GLsizei count)
 			return;
 		count &= ~1;
 		mode = GL_TRIANGLE_STRIP;
+	}
+	else if (mode == GL_QUADS && d_WireframeWanted(context))
+	{
+		/* glPolygonMode GL_LINE / GL_POINT: the quads go to the wireframe
+		 * WHOLE, four vertices each in their own order, as immediate mode's
+		 * d_DrawQuads sends them. Split into triangles first (the branch
+		 * below), d_DrawWireframe saw GL_TRIANGLES and outlined both
+		 * triangles of every quad -- the diagonal included. */
+		int quads = count / 4;
+		int quads_per_chunk = chunk_cap / 4;
+		int q = 0;
+
+		if (quads_per_chunk < 1)
+			return;
+
+		while (q < quads)
+		{
+			int n = quads - q;
+			int i, k, slot = 0;
+
+			if (n > quads_per_chunk)
+				n = quads_per_chunk;
+
+			for (i = 0; i < n; i++)
+				for (k = 0; k < 4; k++)
+					GatherVertexFromArray(context, slot++, first + (q + i) * 4 + k);
+
+			context->VertexBufferPointer = slot;
+			DRAW_GATHERED(d_DrawWireframe(context, GL_QUADS));
+			q += n;
+		}
+		return;
 	}
 	else if (mode == GL_QUADS)
 	{

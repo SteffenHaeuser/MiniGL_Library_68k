@@ -38,10 +38,12 @@
  *     but the state is the cheap half and a second light later is then a shader
  *     variant and nothing else.
  *
- * WHAT IS NOT HERE: GL_LIGHT_MODEL_TWO_SIDE, which is out of reach rather than
- * unfinished -- there is no front/back varying select at this vertex stage, so
- * a back-facing vertex cannot be given a different material. Its token is
- * accepted and stored so that setting it is not an error, and never read.
+ * GL_LIGHT_MODEL_TWO_SIDE: there is no front/back varying select at this
+ * vertex stage, so a back-facing vertex cannot be given a different material
+ * IN ONE DRAW. draw.c therefore emits a lit two-sided draw in two culled
+ * passes -- front faces with the front material, back faces with the back
+ * material and the normal matrix negated -- and this file keeps GL's two
+ * materials (Material, BackMaterial).
  */
 
 #include "sysinc.h"
@@ -75,12 +77,8 @@ static int light_Index(GLenum light)
 }
 
 /*
- * Which material the call addresses. This driver has ONE material, not the
- * front/back pair GL defines, because there is no way to give a back-facing
- * vertex a different colour at this vertex stage (see gl.h). GL_BACK is
- * therefore accepted and applied to the single material rather than rejected:
- * rejecting it would set GL_INVALID_ENUM on a perfectly ordinary call, and an
- * application that checks glGetError can treat a pending error as fatal.
+ * A legal face token: GL_FRONT, GL_BACK or GL_FRONT_AND_BACK, in either
+ * spelling. light_FaceMask below says which of GL's two materials it names.
  *
  * Returns GL_TRUE for any legal face token, GL_FALSE for a bad one.
  */
@@ -89,6 +87,16 @@ static GLboolean light_IsFace(GLenum face)
 	return (face == GL_FRONT || face == GL_BACK || face == GL_FRONT_AND_BACK
 	     || face == MGL_FRONT_SPEC || face == MGL_BACK_SPEC
 	     || face == MGL_FRONT_AND_BACK_SPEC) ? GL_TRUE : GL_FALSE;
+}
+
+/* Which materials a legal face token names: bit 0 front, bit 1 back. */
+int light_FaceMask(GLenum face)
+{
+	if (face == GL_FRONT || face == MGL_FRONT_SPEC)
+		return 1;
+	if (face == GL_BACK || face == MGL_BACK_SPEC)
+		return 2;
+	return 3;
 }
 
 static void light_Copy4(GLfloat *dst, const GLfloat *src)
@@ -249,6 +257,8 @@ void light_SetDefaults(GLcontext context)
 	context->Material.Emission[0] = 0.0f; context->Material.Emission[1] = 0.0f;
 	context->Material.Emission[2] = 0.0f; context->Material.Emission[3] = 1.0f;
 	context->Material.Shininess   = 0.0f;
+	context->BackMaterial         = context->Material;   /* GL: both start equal */
+	context->LitBackPass          = GL_FALSE;
 
 	context->LightModelAmbient[0] = 0.2f;
 	context->LightModelAmbient[1] = 0.2f;
@@ -401,8 +411,9 @@ void GLLightf(GLcontext context, GLenum light, GLenum pname, GLfloat param)
 }
 
 /*
- * GL_COLOR_MATERIAL's parameter. The face is stored only so glGet can answer
- * GL_COLOR_MATERIAL_FACE -- there is one material here, not GL's pair.
+ * GL_COLOR_MATERIAL's parameter. The face is stored so glGet can answer
+ * GL_COLOR_MATERIAL_FACE, and read only by draw.c's two-sided emit, which
+ * tracks the colour on the faces whose material it names.
  *
  * GL_SHININESS is deliberately not accepted: GL names five modes for this call
  * and shininess is not one of them, a scalar having no vertex colour to track.
@@ -443,38 +454,46 @@ void GLMaterialfv(GLcontext context, GLenum face, GLenum pname, const GLfloat *p
 		return;
 	}
 
+	if (pname == GL_SHININESS)
+	{
+		GLMaterialf(context, face, pname, params[0]);
+		return;                     /* GLMaterialf folds and bumps the serial */
+	}
+	if (pname != GL_AMBIENT && pname != GL_DIFFUSE && pname != GL_SPECULAR
+	    && pname != GL_EMISSION && pname != GL_AMBIENT_AND_DIFFUSE)
+	{
+		GLFlagError(context, 1, GL_INVALID_ENUM);
+		return;
+	}
+
 	context->LightSerial++;
 
-	switch (pname)
+	/* GL's two materials: GL_FRONT, GL_BACK, or both. The back one is read
+	 * only by a lit draw under GL_LIGHT_MODEL_TWO_SIDE (draw.c). */
 	{
-		case GL_AMBIENT:
-			light_Copy4(context->Material.Ambient, params);
-			break;
-		case GL_DIFFUSE:
-			light_Copy4(context->Material.Diffuse, params);
-			break;
-		case GL_SPECULAR:
-			light_Copy4(context->Material.Specular, params);
-			break;
-		case GL_EMISSION:
-			light_Copy4(context->Material.Emission, params);
-			break;
+		int mask = light_FaceMask(face);
+		int f;
 
-		/* One call setting both, which is what GL_COLOR_MATERIAL's default mode
-		 * also names. Cheaper to honour here than to make the application issue
-		 * two calls. */
-		case GL_AMBIENT_AND_DIFFUSE:
-			light_Copy4(context->Material.Ambient, params);
-			light_Copy4(context->Material.Diffuse, params);
-			break;
+		for (f = 1; f <= 2; f++)
+		{
+			MGLMaterial *m = (f == 1) ? &context->Material : &context->BackMaterial;
 
-		case GL_SHININESS:
-			GLMaterialf(context, face, pname, params[0]);
-			return;                 /* GLMaterialf folds and bumps the serial */
-
-		default:
-			GLFlagError(context, 1, GL_INVALID_ENUM);
-			return;
+			if ((mask & f) == 0)
+				continue;
+			switch (pname)
+			{
+				case GL_AMBIENT:  light_Copy4(m->Ambient, params);  break;
+				case GL_DIFFUSE:  light_Copy4(m->Diffuse, params);  break;
+				case GL_SPECULAR: light_Copy4(m->Specular, params); break;
+				case GL_EMISSION: light_Copy4(m->Emission, params); break;
+				/* One call setting both, which is what GL_COLOR_MATERIAL's
+				 * default mode also names. */
+				default:
+					light_Copy4(m->Ambient, params);
+					light_Copy4(m->Diffuse, params);
+					break;
+			}
+		}
 	}
 
 	light_Fold(context);
@@ -507,7 +526,10 @@ void GLMaterialf(GLcontext context, GLenum face, GLenum pname, GLfloat param)
 	}
 
 	context->LightSerial++;
-	context->Material.Shininess = param;
+	if (light_FaceMask(face) & 1)
+		context->Material.Shininess = param;
+	if (light_FaceMask(face) & 2)
+		context->BackMaterial.Shininess = param;
 	light_Fold(context);
 }
 
@@ -542,9 +564,8 @@ void GLLightModelf(GLcontext context, GLenum pname, GLfloat param)
 {
 	switch (pname)
 	{
-		/* Both stored, neither read. Two-sided lighting is out of reach at this
-		 * vertex stage and the local-viewer distinction only affects specular,
-		 * which the shader does not compute yet. Accepting them keeps an
+		/* GL_LIGHT_MODEL_TWO_SIDE is read by draw.c's two-pass emit; the
+		 * local-viewer distinction is stored only. Accepting both keeps an
 		 * ordinary glLightModeli call from setting a sticky GL_INVALID_ENUM. */
 		case GL_LIGHT_MODEL_TWO_SIDE:
 			context->LightModelTwoSide = (param != 0.0f) ? GL_TRUE : GL_FALSE;
@@ -610,16 +631,22 @@ void GLGetMaterialfv(GLcontext context, GLenum face, GLenum pname, GLfloat *para
 		return;
 	}
 
+	/* GL_BACK answers the back material; GL_FRONT_AND_BACK is not a legal
+	 * query face in GL, and is answered from the front one as before. */
+	{
+		const MGLMaterial *m = (light_FaceMask(face) == 2) ? &context->BackMaterial : &context->Material;
+
 	switch (pname)
 	{
-		case GL_AMBIENT:   light_Copy4(params, context->Material.Ambient);  break;
-		case GL_DIFFUSE:   light_Copy4(params, context->Material.Diffuse);  break;
-		case GL_SPECULAR:  light_Copy4(params, context->Material.Specular); break;
-		case GL_EMISSION:  light_Copy4(params, context->Material.Emission); break;
-		case GL_SHININESS: params[0] = context->Material.Shininess;         break;
+		case GL_AMBIENT:   light_Copy4(params, m->Ambient);  break;
+		case GL_DIFFUSE:   light_Copy4(params, m->Diffuse);  break;
+		case GL_SPECULAR:  light_Copy4(params, m->Specular); break;
+		case GL_EMISSION:  light_Copy4(params, m->Emission); break;
+		case GL_SHININESS: params[0] = m->Shininess;         break;
 
 		default:
 			GLFlagError(context, 1, GL_INVALID_ENUM);
 			break;
+	}
 	}
 }
