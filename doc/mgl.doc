@@ -1717,28 +1717,26 @@ mgl.lib/MGLTexMemStat
 		MGLTexMemStat( GLcontext, GLint *, GLint * )
 		
 		FUNCTION
-		This function requests information about the library's texture
-		scratch allocator.
+		This function reports how much memory the context's textures
+		take.
 		
 		INPUTS
 		context - the rendering context. gl.h also defines
 		mglTexMemStat(Current, Peak).
-		current - pointer to a GLint that will be filled with the number
-		of bytes currently held by that allocator. May be NULL.
+		current - pointer to a GLint that will be filled with the bytes
+		the textures take now. May be NULL.
 		peak - pointer to a GLint that will be filled with the highest
-		number of bytes it has held at one time. May be NULL.
+		current any call has seen. May be NULL.
 		
 		NOTES
-		IT DOES NOT REPORT TEXTURE MEMORY. The counters belong to the
-		original's small CPU-side byte-accounting allocator, and the only
-		thing this driver allocates through it is the scratch buffer used
-		to convert an application's pixels to RGBA8 -- freed as soon as
-		the upload is done. The memory the textures actually occupy is
-		owned by the backend texture objects and is not counted at all.
+		THE TEXTURES ARE SUMMED AT THE CALL: every resident texture's GPU
+		block, mip chain included, plus the CPU scratch an upload converts
+		through, if one is in progress. Summing at a stats query means no
+		allocation path keeps a second counter in step.
 		
-		So an application holding many megabytes of resident textures
-		normally reads a current of 0 between uploads, and a peak that
-		reflects its single largest texture rather than its total.
+		THE PEAK IS SAMPLED, NOT TRACKED. It is the highest current seen at
+		a call (or the scratch allocator's own peak, if that is higher), so
+		textures loaded and deleted again between two calls never reach it.
 		
 		The counters are library-wide statics, not per context, so two
 		contexts open at once share them. They are reset when a context
