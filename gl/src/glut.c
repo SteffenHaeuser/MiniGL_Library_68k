@@ -632,7 +632,17 @@ static void mglglut_Cleanup(void)
 		mini_CurrentContext = NULL;
 		g_haveContext = 0;
 	}
-	MGLTerm();
+	/* Not in the shared library: there LibOpen ran MGLInit once for every
+	 * client and LibExpunge runs MGLTerm, and closing the bases here left the
+	 * resident library -- every later program, and any program open beside
+	 * this one -- with NULL Intuition, Graphics, Utility and CyberGraphics
+	 * bases (MiniGLInitialized stays TRUE, so nothing reopens them). */
+	{
+		extern GLboolean mglv3d_SharedLibrary;   /* init.c */
+
+		if (!mglv3d_SharedLibrary)
+			MGLTerm();
+	}
 
 	/* After MGLTerm: this is the last thing the shim owns, and closing a device
 	 * cannot fail in a way that would leave the display open. */
