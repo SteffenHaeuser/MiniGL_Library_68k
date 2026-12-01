@@ -4192,7 +4192,7 @@ mgl.lib/glPixelStorei
 
 		INPUTS
 		pname - GL_UNPACK_ALIGNMENT, GL_UNPACK_ROW_LENGTH,
-		        GL_UNPACK_SKIP_PIXELS, GL_UNPACK_SKIP_ROWS,
+		        GL_UNPACK_SKIP_PIXELS, GL_UNPACK_SKIP_ROWS, GL_UNPACK_SWAP_BYTES,
 		        GL_PACK_ALIGNMENT, GL_PACK_ROW_LENGTH, GL_PACK_SKIP_PIXELS,
 		        GL_PACK_SKIP_ROWS, GL_PACK_SWAP_BYTES or GL_PACK_LSB_FIRST
 		param - the value
@@ -4211,9 +4211,12 @@ mgl.lib/glPixelStorei
 		negative row length or skip is GL_INVALID_VALUE. A rejected value
 		leaves the old one in place.
 
-		GL_UNPACK_SWAP_BYTES and GL_UNPACK_LSB_FIRST are LEGAL GL NAMES THAT
-		ARE SILENTLY IGNORED -- not stored, not applied, and deliberately not
-		an error, since refusing a legal name would be worse.
+		GL_UNPACK_SWAP_BYTES is applied to the multi-byte component types a
+		texture upload converts (GL_SHORT, GL_INT, GL_FLOAT and the unsigned
+		ones), the only ones it means anything for; see glTexImage2D.
+		GL_UNPACK_LSB_FIRST is a LEGAL GL NAME THAT IS SILENTLY IGNORED -- not
+		stored, not applied, and deliberately not an error, since refusing a
+		legal name would be worse.
 		GL_PACK_LSB_FIRST is stored and answered but applies only to
 		GL_BITMAP, which this driver never reads.
 
@@ -5110,17 +5113,22 @@ mgl.lib/glTexImage2D
 		border - ignored
 		format - GL_RGBA, GL_RGB, GL_LUMINANCE_ALPHA, GL_LUMINANCE,
 		         GL_ALPHA, GL_COLOR_INDEX, or the counts 3 and 4
-		type - GL_UNSIGNED_BYTE, MGL_UNSIGNED_SHORT_5_6_5 or
-		       MGL_UNSIGNED_SHORT_4_4_4_4
+		type - GL_UNSIGNED_BYTE, MGL_UNSIGNED_SHORT_5_6_5,
+		       MGL_UNSIGNED_SHORT_4_4_4_4, GL_BYTE, GL_UNSIGNED_SHORT,
+		       GL_SHORT, GL_UNSIGNED_INT, GL_INT or GL_FLOAT
 		pixels - the texel data
 
 		NOTES
-		ONLY THREE TYPES ARE ACCEPTED. GL_UNSIGNED_BYTE and MiniGL's two
-		packed 16-bit types; every other GL 1.1 type, GL_FLOAT, GL_SHORT,
-		GL_UNSIGNED_INT and the rest, is refused with
-		GL_INVALID_OPERATION. The check is essential rather than tidy: the
-		format-to-source mapping does not look at `type` for GL_RGBA and
-		GL_RGB, so float pixels would otherwise be uploaded as bytes.
+		GL_UNSIGNED_BYTE AND MiniGL's TWO PACKED 16-BIT TYPES ARE READ AS THEY
+		ARE. GL 1.1's other six, GL_BYTE, GL_UNSIGNED_SHORT, GL_SHORT,
+		GL_UNSIGNED_INT, GL_INT and GL_FLOAT, are converted to bytes first, by
+		GL's rules -- a float clamped to [0,1], an unsigned c/(2^b-1), a signed
+		(2c+1)/(2^b-1) clamped at 0 -- for the RGBA, RGB, LUMINANCE_ALPHA,
+		LUMINANCE and ALPHA formats, with the unpack state and
+		GL_UNPACK_SWAP_BYTES applied; that costs a scratch copy. Any other type,
+		or one of the six with another format, records GL_INVALID_ENUM: the
+		format-to-source mapping does not look at `type` for GL_RGBA and GL_RGB,
+		so such pixels would otherwise be uploaded as bytes.
 
 		INTERNALFORMAT IS NOT REALLY HONOURED. Every texture is stored as
 		RGBA8 whatever is asked for; internalformat is read for ONE thing
@@ -5263,13 +5271,12 @@ mgl.lib/glTexSubImage2D
 		width - width of the rectangle
 		height - height of the rectangle
 		format - as glTexImage2D
-		type - GL_UNSIGNED_BYTE, MGL_UNSIGNED_SHORT_5_6_5 or
-		       MGL_UNSIGNED_SHORT_4_4_4_4
+		type - as glTexImage2D
 		pixels - the texel data
 
 		NOTES
-		The same format and type restrictions as glTexImage2D(), and the same
-		GL_INVALID_OPERATION for any other type.
+		The same formats and types as glTexImage2D(), the wide types converted
+		the same way, and the same GL_INVALID_ENUM for any other type.
 
 		THE RGBA8 FAST PATH applies here as it does to glTexImage2D: an
 		RGBA8 source, into a texture whose internalformat keeps alpha, with
