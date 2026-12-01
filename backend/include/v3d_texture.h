@@ -296,7 +296,7 @@ int  v3d_texture_retire_mem(V3DDevice* device, v3d_mem* mem);
  * (gl_FramePresent does it first): a dropped frame submits no command
  * list, so its parked blocks are named by nothing and equally safe to
  * release. */
-void v3d_texture_parked_mark_submitted(void);
+void v3d_texture_parked_mark_submitted(V3DDevice* device);
 
 /* Release parked blocks whose command list has retired. Call ONLY after a
  * render wait has actually succeeded. */

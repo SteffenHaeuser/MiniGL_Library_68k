@@ -344,9 +344,26 @@ int v3d_mem_alloc(V3DDevice* device, v3d_mem* m, unsigned size)
 
 #endif /* V3D_MEM_USE_MAILBOX */
 
+/* SEVERAL CONTEXTS: every context runs v3d_init on its own V3DDevice, but
+ * there is one V3D. Switching the QPUs off at a context's v3d_free stopped
+ * every other context's rendering, so only the last user does it. */
+static int s_v3d_users = 0;
+
 void v3d_free(V3DDevice* device)
 {
     int ret;
+
+    if (device->counted)
+    {
+        device->counted = 0;
+        if (s_v3d_users > 0)
+            s_v3d_users--;
+    }
+    if (s_v3d_users > 0)
+    {
+        D(("v3d_free: %ld other context(s) still use the V3D -- QPUs left on\n", (LONG)s_v3d_users));
+        return;
+    }
 
     D(("v3d_free\n"));
     /* Leak check: v3d_mem_alloc adds ->size to device->BytesAllocated and
@@ -480,6 +497,11 @@ int v3d_init(V3DDevice* device)
 #endif
 
                         ret = 0;
+                        if (!device->counted)
+                        {
+                            device->counted = 1;
+                            s_v3d_users++;
+                        }
                     } else {
                         E(("v3d_init: Could not open /soc -- returning -1\n"));
                         MailBox = 0;

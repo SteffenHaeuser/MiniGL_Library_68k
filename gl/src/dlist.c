@@ -171,9 +171,43 @@ void dl_FreeAll(void)
     s_list      = NULL;
     s_nlist     = 0;
     s_compiling = 0;
+    s_mode      = 0;
 }
 
 /* ---------------------------------------------------------------- names ---- */
+
+/* SEVERAL CONTEXTS (draw.c, mglv3d_ContextSwitch): the lists, their names and
+ * the list being compiled belong to the context that made them, so all of
+ * this file's state travels with it. One namespace for every program let two
+ * programs that name their lists themselves (glNewList(1, ...) without
+ * glGenLists) overwrite each other's, and another context's glEnd was
+ * captured into a list being compiled. With no context to switch to (before
+ * a create) the state is empty; MGLDeleteContext frees the running context's
+ * lists (dl_FreeAll). */
+void dl_SwapContext(GLcontext from, GLcontext to)
+{
+    if (from)
+    {
+        from->DlList      = (void *)s_list;
+        from->DlNList     = s_nlist;
+        from->DlCompiling = s_compiling;
+        from->DlMode      = s_mode;
+    }
+    if (to)
+    {
+        s_list      = (dl_list *)to->DlList;
+        s_nlist     = to->DlNList;
+        s_compiling = to->DlCompiling;
+        s_mode      = to->DlMode;
+    }
+    else
+    {
+        s_list      = NULL;
+        s_nlist     = 0;
+        s_compiling = 0;
+        s_mode      = 0;
+    }
+}
 
 /* For glGet (others.c): the list being compiled (0 when none) and its mode
  * (0 when none, as GL answers GL_LIST_MODE outside glNewList/glEndList). */

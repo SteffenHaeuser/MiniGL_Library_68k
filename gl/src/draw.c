@@ -2391,6 +2391,11 @@ typedef struct
 
 #pragma pack(pop)
 
+/* Transform-feedback dedup (gl_EmitPrimitiveV3DExOne), at file scope so
+ * mglv3d_ContextSwitch can force a re-emit. */
+static v3d_u32 s_tf_gen  = 0xFFFFFFFFUL;
+static int     s_tf_prim = -1;
+
 static d_srec_key     s_srec;
 static ULONG          s_srec_tpl[D_SR_MAXWORDS];
 static d_defattr_memo s_defattr;
@@ -5080,9 +5085,6 @@ static void gl_EmitPrimitiveV3DExOne(GLcontext context, int* indices, int count,
 	 * gl_EnsureDrawState. */
 	{
 		extern v3d_u32 g_v3d_cl_generation;
-		static v3d_u32 s_tf_gen  = 0xFFFFFFFFUL;
-		static int     s_tf_prim = -1;
-
 		if (s_tf_gen != g_v3d_cl_generation)
 		{
 			s_tf_gen  = g_v3d_cl_generation;
@@ -5380,8 +5382,14 @@ void d_FreeSeq(void)
 GLboolean d_AllocSeq(int size)
 {
 	int  i;
-	int *seq = malloc(sizeof(int) * size);
+	int *seq;
 
+	/* ONE TABLE FOR EVERY CONTEXT, so it only grows: a second context with a
+	 * smaller vertex buffer must not shrink the table under the first, whose
+	 * draws number up to its own size (d_SeqCount would clamp them). */
+	if (s_seq != NULL && s_seq_size >= size)
+		return GL_TRUE;
+	seq = malloc(sizeof(int) * size);
 	if (!seq)
 		return GL_FALSE;
 	for (i = 0; i < size; i++)
@@ -5580,6 +5588,74 @@ void d_FreeWire(void)
 		free(s_wire);
 	s_wire = NULL;
 	s_wire_pairs = 0;
+}
+
+/*
+ * SEVERAL CONTEXTS: the shell calls this before the first call of a context
+ * other than the one whose calls ran last (under its library lock, so no two
+ * contexts run in the core at once).
+ *
+ * The per-draw memos in this file (s_dd, s_texcache, s_srec, s_defattr, s_vum,
+ * s_rectm, s_colm, s_fogm, s_lockpos, the transform-feedback dedup) remember
+ * what was already written into "the" control list and state buffer. Most are
+ * keyed on g_v3d_cl_generation and the state buffer's start, which differ
+ * between contexts in practice; this makes a stale hit impossible rather than
+ * unlikely. Invalidated, not reset by bumping the generation -- see
+ * gl_InvalidateTexStateCache for why a bump would swallow a re-emit. Each memo
+ * just recomputes on the next draw, and the dedup re-emits its packets.
+ *
+ * ONE RENDER IN FLIGHT, AND IT IS THE RUNNING CONTEXT'S. A fullscreen present
+ * leaves its render running until that context's next frame; the next
+ * context's present would then read the V3D's one render-frame counter while
+ * that render is still going, its wait would succeed on the OTHER context's
+ * completion, and it would unlock its bitmap and recycle parked textures and
+ * spill blocks its own render still reads (and the submit task's interrupt
+ * clear could swallow the other job's out-of-memory bit). So the outgoing
+ * context's render is collected first -- a busy wait plus a release claimed
+ * under Forbid, safe from the calling task. Several contexts lose the
+ * CPU/GPU overlap across a switch; one context loses nothing.
+ *
+ * Values that are per context in meaning but global in storage travel with
+ * the context: the frame number textures are stamped with (renaming decides
+ * on it), the render-wait bound (scaled to the context's size; set by
+ * whichever context was made or resized last), and dlist.c's lists, names
+ * and list being compiled. With to == NULL (before a create) the list state
+ * is left empty.
+ */
+void mglv3d_ContextSwitch(GLcontext from, GLcontext to)
+{
+	extern void dl_SwapContext(GLcontext from, GLcontext to);   /* dlist.c */
+	extern void MGLFlushPendingRender(GLcontext context);        /* context.c */
+	extern v3d_u32 g_v3d_cl_generation;
+	extern v3d_u32 g_v3d_render_timeout_iterations;              /* v3d_submit_timeout.c */
+	int i;
+
+	if (from && from->backend.render_pending)
+		MGLFlushPendingRender(from);
+
+	s_dd.gen = 0xFFFFFFFFUL;
+	for (i = 0; i < D_TEXCACHE_SIZE; i++)
+		s_texcache[i].tex = NULL;
+	s_srec.valid    = 0;
+	s_defattr.valid = 0;
+	s_vum.valid     = 0;
+	s_rectm.valid   = 0;
+	s_colm.valid    = 0;
+	s_fogm.valid    = 0;
+	s_lockpos.buf   = NULL;
+	s_lockpos.gen   = 0xFFFFFFFFUL;
+	s_tf_gen        = g_v3d_cl_generation;   /* "this pass, no primitive yet": */
+	s_tf_prim       = -1;                    /* the next draw re-emits the specs */
+
+	if (from)
+		from->V3DFrameNumber = g_mglv3d_frame_number;
+	if (to)
+	{
+		g_mglv3d_frame_number = (to->V3DFrameNumber != 0) ? to->V3DFrameNumber : 1;
+		g_v3d_render_timeout_iterations =
+			((v3d_u32)to->backend.width * (v3d_u32)to->backend.height) >> 2;
+	}
+	dl_SwapContext(from, to);
 }
 
 /* Room for `pairs` edges of two indices each; grown and kept, like s_seq. */

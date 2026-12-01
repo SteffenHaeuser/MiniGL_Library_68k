@@ -1605,6 +1605,32 @@ void MGLExit(GLcontext context)
 	context->Running = GL_FALSE;
 }
 
+/* SEVERAL CONTEXTS: MGLMainLoop runs the program's whole loop, so the shared
+ * library's shell calls it outside its library lock (a lock held across the
+ * loop would stop every other program) -- but the loop's own flushes touch
+ * the backend's shared lists. The shell points this at a function that takes
+ * its lock (enter != 0, answering 0 when the context is no live one) and
+ * releases it (enter == 0) around them; NULL, as in a static build, means
+ * nothing to take. The callbacks run outside it and
+ * lock per call themselves. */
+int (*mglv3d_LoopGuard)(GLcontext context, int enter) = 0;
+
+static void mgl_LoopFlush(GLcontext context)
+{
+	extern void MGLFlushPendingRender(GLcontext context);
+
+	if (!mglv3d_LoopGuard)
+	{
+		MGLFlushPendingRender(context);
+		return;
+	}
+	/* Entering answers whether the context is still live; the lock is held
+	 * either way and released by the second call. */
+	if (mglv3d_LoopGuard(context, 1))
+		MGLFlushPendingRender(context);
+	(void)mglv3d_LoopGuard(context, 0);
+}
+
 void MGLMainLoop(GLcontext context)
 {
 	struct IntuiMessage *imsg;
@@ -1655,8 +1681,7 @@ void MGLMainLoop(GLcontext context)
 		 * library call while a bitmap is locked (see vid_OpenDisplay,
 		 * context.c). Flushing it here, every iteration, guarantees no
 		 * lock is ever outstanding across this call. */
-		extern void MGLFlushPendingRender(GLcontext context);
-		MGLFlushPendingRender(context);
+		mgl_LoopFlush(context);
 
 		while (imsg = (struct IntuiMessage *)GetMsg(window->UserPort))
 		{
@@ -1778,7 +1803,7 @@ void MGLMainLoop(GLcontext context)
 			 * the rule the GetMsg flush above answers. Running is re-tested
 			 * because a handler may have called MGLExit. GLUT never reaches
 			 * this: GLUTMainLoop installs its trampoline unconditionally. */
-			MGLFlushPendingRender(context);
+			mgl_LoopFlush(context);
 			WaitPort(window->UserPort);
 		}
 	} /* While running */

@@ -540,6 +540,15 @@ static void vid_ResetRequests(void)
 	g_v3d_requested_zbuffer_bits = 32;
 }
 
+/* Contexts alive in the library (MGLInitContext succeeded, MGLDeleteContext
+ * not yet run). The buffers every context shares -- draw.c's vertex-number
+ * table and wireframe buffer, and the blank pointer sprite below -- are freed
+ * only with the last one. */
+static int s_live_contexts = 0;
+
+/* ONE blank sprite for every context's window: freed only when no other
+ * context is alive, since another fullscreen context's backdrop window may
+ * still be showing it (vid_DeletePointer). */
 static UWORD *MousePointer = 0;
 
 /* OF: AllocVec size 8 (was 12) with MEMF_PUBLIC, and the SetPointer
@@ -555,11 +564,16 @@ static void vid_Pointer(struct Window *window)
 	if (window)         SetPointer(window, MousePointer, 0, 0, 0, 0);
 }
 
-static void vid_DeletePointer(struct Window *window)
+static void vid_DeletePointer(GLcontext context, struct Window *window)
 {
 	if (window)         ClearPointer(window);
-	FreeVec(MousePointer);
-	MousePointer = 0;
+	/* No OTHER context alive: the caller is counted only if its init went
+	 * through (a create that failed in MGLInitContext is not). */
+	if (s_live_contexts - (context->LiveCounted ? 1 : 0) <= 0)
+	{
+		FreeVec(MousePointer);
+		MousePointer = 0;
+	}
 }
 
 /*
@@ -597,7 +611,7 @@ void MGLClearPointer(GLcontext context)
 	extern void MGLFlushPendingRender(GLcontext context);
 
 	MGLFlushPendingRender(context);
-	vid_DeletePointer(context->inputWindow);
+	vid_DeletePointer(context, context->inputWindow);
 }
 
 void GLScissor(GLcontext context, GLint x, GLint y, GLsizei width, GLsizei height)
@@ -908,7 +922,8 @@ static void vid_CloseDisplay(GLcontext context, GLboolean keep_backend)
 	 * vid_OpenDisplay's own comment) -- v3dWindow stays NULL for the
 	 * whole fullscreen session, so vid_DeletePointer(v3dWindow) below
 	 * never actually clears a pointer from it (skips via its own NULL
-	 * check), it just does the real MousePointer FreeVec unconditionally.
+	 * check); it only frees the shared MousePointer sprite, when no other
+	 * context is alive.
 	 * inputWindow is the real window whose pointer vid_Pointer() actually
 	 * blanked -- ClearPointer it directly here.
 	 * MUST close inputWindow BEFORE CloseScreen below: it's a child
@@ -923,7 +938,7 @@ static void vid_CloseDisplay(GLcontext context, GLboolean keep_backend)
 		context->inputWindow = NULL;
 	}
 
-	vid_DeletePointer(context->v3dWindow);
+	vid_DeletePointer(context, context->v3dWindow);
 	if (context->v3dWindow) CloseWindow(context->v3dWindow);
 
 	if (context->v3dScreen) CloseScreen(context->v3dScreen);
@@ -3098,7 +3113,7 @@ static v3d_wait_result gl_FramePresent(GLcontext context)
 	 * named by nothing and are equally safe to release at the next wait.
 	 * Marking only at the submit would strand them until teardown on exactly
 	 * the paths where memory is already under stress. */
-	v3d_texture_parked_mark_submitted();
+	v3d_texture_parked_mark_submitted(&context->device);
 
 	if (!backend->frame_active)
 		return v3d_wait_result_success; /* nothing accumulated -- e.g. mglSwitchDisplay called twice in a row */
@@ -4393,6 +4408,7 @@ void MGLSwitchDisplay(GLcontext context)
 extern void FreeMtex();
 extern GLboolean AllocMtex(int size);
 
+
 GLboolean MGLInitContext(GLcontext context)
 {
 	int i;
@@ -4812,6 +4828,9 @@ GLboolean MGLInitContext(GLcontext context)
 
 	D(("MGLInitContext: exit OK\n"));
 
+	context->LiveCounted = GL_TRUE;
+	s_live_contexts++;
+
 	return GL_TRUE;
 }
 
@@ -5110,9 +5129,23 @@ void MGLDeleteContext(GLcontext context)
 		extern void d_FreeWire(void);
 		extern void dl_FreeAll(void);
 
-		d_FreeSeq();
-		d_FreeWire();
+		if (context->LiveCounted)
+		{
+			context->LiveCounted = GL_FALSE;
+			if (s_live_contexts > 0)
+				s_live_contexts--;
+		}
+		/* The display lists are this context's (it is the running one here:
+		 * dlist.c's state travels with the context, draw.c
+		 * mglv3d_ContextSwitch). The vertex-number table and the wireframe
+		 * buffer are shared by every context: only the last one takes them
+		 * along. */
 		dl_FreeAll();
+		if (s_live_contexts == 0)
+		{
+			d_FreeSeq();
+			d_FreeWire();
+		}
 	}
 
 	/* Zeroed with the free: mglTexMemStat below walks the table. */
@@ -5129,14 +5162,18 @@ void MGLDeleteContext(GLcontext context)
 	{
 		extern void tex_ResetStats(void);
 
-		/* A non-zero current here is texture memory this context never gave
-		 * back. The counters are file statics, so they are reset too: in the
-		 * resident library the next program would inherit this one's peak. */
+		/* A non-zero current here is texture memory not given back -- this
+		 * context's or, with several contexts alive, the others' too (the
+		 * counters are the library's). The counters are file statics, so they are reset too: in the
+		 * resident library the next program would inherit this one's peak --
+		 * but only with the last context, since they count every context's
+		 * textures. */
 		MGLTexMemStat(context, &current, &peak);
 		if (current != 0)
 			D(("Warning: %ld bytes of texture memory still charged at context delete\n",
 			       (long)current));
-		tex_ResetStats();
+		if (s_live_contexts == 0)
+			tex_ResetStats();
 	}
 
 	/*

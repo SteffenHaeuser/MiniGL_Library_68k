@@ -53,6 +53,14 @@ typedef struct V3DFrame {
 
     v3d_mem spill_blocks[V3D_MAX_SPILL_BLOCKS];
     int spill_count;
+
+    /* This context's own job count: built = jobs whose render was submitted,
+     * so the job being built is built + 1; the retire list's entries carry
+     * the frame they belong to and that number (v3d_frame.c). Per context,
+     * because a render wait proves only the waiting context's own jobs done.
+     * Start at 0 (the context is allocated cleared). */
+    v3d_u32 jobs_submitted;
+    int     job_spills;
 } V3DFrame;
 
 /* Event counters, monotonic, never reset. For diagnostics and hardware tests. */

@@ -30,6 +30,7 @@ typedef struct V3DDevice {
     struct DOSBase*  dosbase;
     v3d_u32 BytesAllocated;
     struct v3d_device_info deviceInfo;
+    int counted;                     /* this device holds one of v3d_device.c's V3D users */
 } V3DDevice;
 
 int  v3d_init(V3DDevice* device);
