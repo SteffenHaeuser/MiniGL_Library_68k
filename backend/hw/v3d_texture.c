@@ -368,7 +368,7 @@ int v3d_texture_alloc_mipchain(V3DDevice* device, V3DTexture* tex, v3d_u8 want_l
      * on this path -- the promotion has already succeeded and the texture is
      * correct -- but the old block is then freed immediately, which keeps the
      * hazard parking exists to avoid: such a draw may still name it. */
-    if (v3d_texture_park_mem(device, &old_mem) < 0)
+    if (v3d_texture_retire_mem(device, &old_mem) < 0)
         v3d_mem_free(device, &old_mem);
 
     tex->num_levels = want_levels;
@@ -473,6 +473,7 @@ void v3d_texture_free(V3DDevice* device, V3DTexture* tex)
 typedef struct {
     v3d_mem mem;
     v3d_u8  submitted;   /* 1 once a CL that may name this block has been submitted */
+    v3d_u8  release;     /* 1: freed at the drain, never pooled (v3d_texture_retire_mem) */
 } v3d_parked_mem;
 
 static v3d_parked_mem s_park[V3D_TEX_PARK_MAX];
@@ -522,10 +523,8 @@ static int tex_pool_alloc(V3DDevice* device, v3d_mem* out, v3d_u32 size)
     return v3d_mem_alloc(device, out, size);
 }
 
-int v3d_texture_park_mem(V3DDevice* device, v3d_mem* mem)
+static int tex_park(v3d_mem* mem, v3d_u8 release)
 {
-    (void)device;
-
     if (!mem->hostptr)
         return 0;                    /* nothing to park */
     if (s_park_count >= V3D_TEX_PARK_MAX)
@@ -533,6 +532,7 @@ int v3d_texture_park_mem(V3DDevice* device, v3d_mem* mem)
 
     s_park[s_park_count].mem = *mem;
     s_park[s_park_count].submitted = 0;
+    s_park[s_park_count].release = release;
     s_park_count++;
 
     /* The caller no longer owns the block; zeroing here makes a stray
@@ -542,6 +542,25 @@ int v3d_texture_park_mem(V3DDevice* device, v3d_mem* mem)
     mem->busaddr = 0;
     mem->hostptr = 0;
     return 0;
+}
+
+int v3d_texture_park_mem(V3DDevice* device, v3d_mem* mem)
+{
+    (void)device;
+    return tex_park(mem, 0);
+}
+
+/* THE POOL IS FOR RENAMES ONLY. tex_pool_alloc is called by v3d_texture_rename
+ * and nothing else -- v3d_texture_alloc and the mip-chain promotion allocate
+ * fresh -- so a deleted texture's block that went into the pool stayed there,
+ * allocated, until the context was deleted: each deleted 2048x2048 texture
+ * kept its 16.8 MB, and a game that deletes its textures at every level change
+ * gained the whole set each time. Such a block is parked only for the GPU's
+ * sake and freed at the drain. */
+int v3d_texture_retire_mem(V3DDevice* device, v3d_mem* mem)
+{
+    (void)device;
+    return tex_park(mem, 1);
 }
 
 void v3d_texture_parked_mark_submitted(void)
@@ -567,7 +586,7 @@ void v3d_texture_drain_parked(V3DDevice* device)
             continue;
         }
 
-        if (s_pool_count < V3D_TEX_POOL_MAX)
+        if (!s_park[i].release && s_pool_count < V3D_TEX_POOL_MAX)
             s_pool[s_pool_count++] = s_park[i].mem;
         else
             v3d_mem_free(device, &s_park[i].mem);

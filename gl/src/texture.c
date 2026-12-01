@@ -360,11 +360,11 @@ void GLDeleteTextures(GLcontext context, GLsizei n, const GLuint *textures)
 			 * AmigaOS since this is AllocVec memory, and it is bounded by the
 			 * deletes in that one frame. The counter is the signal to raise
 			 * V3D_TEX_PARK_MAX rather than to go looking for a leak. */
-			if (v3d_texture_park_mem(&context->device, &doomed->texture_mem) < 0)
+			if (v3d_texture_retire_mem(&context->device, &doomed->texture_mem) < 0)
 			{
 				MGLFlushPendingRender(context);
 
-				if (v3d_texture_park_mem(&context->device, &doomed->texture_mem) < 0)
+				if (v3d_texture_retire_mem(&context->device, &doomed->texture_mem) < 0)
 				{
 					g_mglv3d_texture_park_overflows++;
 					E(("GLDeleteTextures: park list full after a flush -- "
