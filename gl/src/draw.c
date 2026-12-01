@@ -176,6 +176,10 @@ void d_DrawFlat	         (GLcontext);
 void d_DrawWireframe     (GLcontext, int);   /* glPolygonMode GL_LINE/GL_POINT */
 static void d_DrawWireframeLocked(GLcontext, int, GLenum, const GLvoid *, int);
 
+/* Non-zero while a vertex-array draw transforms and packs its gathered
+ * vertices (defined further down, with its values). */
+extern int g_mglv3d_vb_gather;
+
 /*
  * glPolygonMode, tested at the top of each polygon d_Draw*. Both faces must
  * agree: there is one decomposition, and a front mode differing from the back
@@ -331,7 +335,8 @@ void v_GenTexCoords(GLcontext context, int vertex)
 	ul = 1.0f / ul;
 	ux = ex * ul; uy = ey * ul; uz = ez * ul;
 
-	nbp = (context->NormalBufferPointer > 0) ? (int)vert->normal : 0;
+	/* An array draw's gathered normals too -- see d_PackNormal3. */
+	nbp = (context->NormalBufferPointer > 0 || g_mglv3d_vb_gather) ? (int)vert->normal : 0;
 
 	#define nrm(c) (context->NormalBuffer[nbp].c)
 	#define b(x) (context->InvRot[x])
@@ -1592,7 +1597,7 @@ static inline void d_PackPos3(FLOAT* p, const MGLVertex* v)
  * WHICH SLOT. Exactly draw.c's texgen rule, and getting this wrong throws away
  * the most common way an application sets a normal:
  *
- *     nbp = (NormalBufferPointer > 0) ? v->normal : 0
+ *     nbp = (NormalBufferPointer > 0 || g_mglv3d_vb_gather) ? v->normal : 0
  *
  * SLOT 0 IS NOT A FALLBACK, IT IS THE CURRENT NORMAL. GLBegin copies the last
  * pushed normal down into slot 0 and then rewinds the pointer to 0
@@ -1621,9 +1626,16 @@ static inline void d_PackPos3(FLOAT* p, const MGLVertex* v)
  * in every shipping game that never calls glNormal3f, and changing it would alter
  * their output.
  */
+/* ARRAY DRAWS READ THEIR OWN SLOT TOO. The gathers (GatherVertexFromArray,
+ * GatherVertexFromIndex) store each vertex's GL_NORMAL_ARRAY normal at
+ * NormalBuffer[dstIndex] and set v->normal = dstIndex -- or 0, the current
+ * normal, without the array. But NormalBufferPointer counts IMMEDIATE-mode
+ * normals and glBegin rewinds it, so in an array draw it is 0, and testing it
+ * alone sent every array vertex to slot 0: each glDrawArrays/glDrawElements
+ * was lit with its FIRST vertex's normal, flat. */
 static inline void d_PackNormal3(FLOAT* p, const MGLVertex* v, const GLcontext context)
 {
-	int              nbp = (context->NormalBufferPointer > 0) ? (int)v->normal : 0;
+	int              nbp = (context->NormalBufferPointer > 0 || g_mglv3d_vb_gather) ? (int)v->normal : 0;
 	const MGLNormal* n   = &context->NormalBuffer[nbp];
 
 	if (nbp == 0 && n->x == 0.0f && n->y == 0.0f && n->z == 0.0f)

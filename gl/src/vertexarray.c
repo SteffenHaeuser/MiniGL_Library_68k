@@ -723,10 +723,10 @@ static __attribute__((noinline)) void GatherVertexFromArray(GLcontext context, i
 	 * 1.1 specifies: the current normal is undefined after a DrawArrays or
 	 * DrawElements that had GL_NORMAL_ARRAY enabled.
 	 *
-	 * Without the array this stays 0 exactly as before, which is what keeps the
-	 * whole feature behind the lit switch: draw.c only reads NormalBuffer when
-	 * its D_SR_LIT shape bit is set, so an unlit array draw pays nothing here
-	 * beyond the branch.
+	 * Without the array this stays 0 exactly as before, so a draw without one
+	 * is unchanged. With it, draw.c's lit packer (d_PackNormal3) and sphere-map
+	 * texgen (v_GenTexCoords) read each gathered vertex's own slot; any other
+	 * draw pays nothing here beyond the copy.
 	 */
 	if ((context->ClientState & GLCS_NORMAL) && context->NormalArrayPointer != NULL)
 	{

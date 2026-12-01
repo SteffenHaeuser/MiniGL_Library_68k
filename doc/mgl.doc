@@ -5441,9 +5441,11 @@ mgl.lib/glArrayElement
 		default 256) is refused one slot at a time with GL_OUT_OF_MEMORY and
 		those indices are lost.
 		
-		No normal is recorded or gathered. The gather hardcodes the vertex's
-		normal index to 0, so an array-sourced vertex cannot be lit per vertex
-		and cannot be sphere-mapped per vertex; see glDrawElements.
+		No normal is recorded with the index. glEnd's glDrawElements gathers
+		each vertex's normal from GL_NORMAL_ARRAY when that array is enabled
+		and bound, so the run is lit and sphere-mapped per vertex; without it
+		every vertex takes normal slot 0, one normal for the run. See
+		glDrawElements.
 		
 		Only the unit 0 texture coordinate is snapshotted. Unit 1 has no
 		per-slot snapshot and is gathered as zero unless its own coordinate
@@ -6844,8 +6846,8 @@ mgl.lib/glLightfv
 		GL_COLOR_MATERIAL is implemented; see glColorMaterial.
 		GL_LIGHT_MODEL_TWO_SIDE is not implemented; see glLightModelf.
 		
-		Array-sourced geometry cannot be lit per vertex, because the array
-		gathers hardcode the normal index; see glDrawArrays.
+		Array-sourced geometry is lit per vertex when GL_NORMAL_ARRAY supplies
+		its normals; see glNormalPointer.
 		
 		A bad light name, a bad pname or a NULL params flags GL_INVALID_ENUM.
 		
@@ -7291,11 +7293,12 @@ mgl.lib/glNormalPointer
 		one live. glIndexPointer and glEdgeFlagPointer do the opposite, because
 		nothing dereferences those.
 		
-		THE ARRAY IS READ ONLY BY A LIT DRAW. draw.c gathers a normal only when its
-		lit shape bit is set -- GL_LIGHTING enabled, the draw not in clip space, and
-		multitexture, where used, GL_MODULATE without fog. An unlit array draw
-		ignores the array completely and costs nothing for it. A light does NOT have
-		to be enabled.
+		THE ARRAY IS READ BY A LIT DRAW AND BY SPHERE-MAP TEXGEN. The gather copies
+		each vertex's normal whenever the array is enabled, and the lit shader --
+		GL_LIGHTING enabled, the draw not in clip space, and multitexture, where
+		used, GL_MODULATE without fog -- and GL_SPHERE_MAP texgen each use that
+		vertex's own. Any other draw ignores them. A light does NOT have to be
+		enabled.
 		
 		THE CURRENT NORMAL IS CLOBBERED. A gathered normal is written into the
 		vertex's own normal-buffer slot, and slot 0 doubles as the current
