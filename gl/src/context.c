@@ -629,6 +629,7 @@ void GLScissor(GLcontext context, GLint x, GLint y, GLsizei width, GLsizei heigh
 
 void MGLFlushPendingRender(GLcontext context);
 static void MGLSubmitterStop(GLcontext context);
+static GLboolean MGLSubmitterIsCallers(GLcontext context);
 
 /* THE HVS DISPLAY LIST, for the flip that writes its own plane pointer.
  *
@@ -815,9 +816,17 @@ static void vid_CloseDisplay(GLcontext context, GLboolean keep_backend)
 	/* The submit task goes before the display does: collect whatever frame is
 	 * in flight -- which is what releases the lock it holds, inside the task
 	 * -- and then wind the task down. Both are no-ops on the vid_OpenDisplay
-	 * failure path, where no task exists yet. */
+	 * failure path, where no task exists yet.
+	 *
+	 * The collect runs from any task: it busy-waits for the render and claims
+	 * the release under Forbid, and the display must not go while a render
+	 * still writes into it. The STOP only from the task that owns it, as in
+	 * vid_CloseWindow: it waits on the owner's reply port and signals, so a
+	 * fullscreen context deleted from another task hung there for good. Such
+	 * a context keeps its submit task instead, as a window context does. */
 	MGLFlushPendingRender(context);
-	MGLSubmitterStop(context);
+	if (MGLSubmitterIsCallers(context))
+		MGLSubmitterStop(context);
 
 #ifdef MGLV3D_FRAMEPROF
 	mglv3d_fp_close();
@@ -1334,6 +1343,27 @@ Duh:
 static void vid_CloseWindow(GLcontext context)
 {
 	D(("vid_CloseWindow: entry, bitmapLock=%lx\n", (ULONG)context->bitmapLock));
+
+	/* The submit task goes first, exactly as in vid_CloseDisplay: collect the
+	 * frame in flight, then wind the task down. Every context shape gets one
+	 * at its first present (MGLSubmitterStart), so a window or bitmap context
+	 * that skipped this left the task running -- its 16 KB stack, its
+	 * timer.device request and three signals of the application's task --
+	 * on every delete, and after about five contexts the application had no
+	 * signals left for a new submitter and every frame was dropped. No-ops on
+	 * the open-failure paths, where no task exists yet.
+	 *
+	 * The collect runs from any task: it busy-waits for the render and claims
+	 * the release under Forbid, and the bitmap and the backend must not go
+	 * while a render still uses them. The STOP only from the task that owns
+	 * the submit task -- the one that presented first: it waits on the
+	 * owner's reply port and signals and frees them, so from any other task
+	 * it would hang (the reply goes to the owner) or free that task's bits. A
+	 * context deleted from another task than the one that drew with it keeps
+	 * its submit task, as every one did before. */
+	MGLFlushPendingRender(context);
+	if (MGLSubmitterIsCallers(context))
+		MGLSubmitterStop(context);
 
 	if (context->bitmapLock)
 	{
@@ -2470,6 +2500,16 @@ static GLboolean MGLSubmitterStart(GLcontext context)
 	D(("MGLSubmitterStart: submit task running at pri %ld, timer %s\n",
 	   (LONG)s->task->tc_Node.ln_Pri, s->timerIO ? "armed" : "UNAVAILABLE"));
 	return GL_TRUE;
+}
+
+/* TRUE when the calling task may collect and stop the submitter: there is
+ * none, or the caller is its owner, whose signals its reply port and death
+ * signal are. */
+static GLboolean MGLSubmitterIsCallers(GLcontext context)
+{
+	struct MGLSubmitter *s = context->submitter;
+
+	return (GLboolean)(s == NULL || s->owner == FindTask(NULL));
 }
 
 /* Callers must have collected any outstanding reply first: there is one
